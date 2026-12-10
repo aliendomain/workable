@@ -34,7 +34,7 @@
     "eslint": "^9",
     "eslint-config-next": "16.3.3",
     "jsdom": "^29.1.1",
-    "shadcn": "^4.23.0",
+    "shadcn": "^4.24.1",
     "tailwindcss": "^4",
     "typescript": "^5"
   },
