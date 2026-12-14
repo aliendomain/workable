@@ -1546,6 +1546,105 @@ public sealed class WorkflowExecutorsShould
     }
 
     [Theory]
+    [InlineData(false, "receipt")]
+    [InlineData(true, "receipt")]
+    [InlineData(false, "handle")]
+    [InlineData(true, "handle")]
+    [InlineData(false, "snapshot")]
+    [InlineData(true, "snapshot")]
+    [InlineData(false, "active")]
+    [InlineData(true, "active")]
+    [InlineData(false, "loop-snapshot")]
+    [InlineData(true, "loop-snapshot")]
+    public async Task PreserveChildCompletionWhenDurableStateDisappearsDuringObservation(bool authoritative, string completionSource)
+    {
+        var workerId = WorkerId.New();
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.retained-child-completion", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        run.MarkStepCompleted("dispatch", [workerId]);
+        var output = WorkOutput.FromValue("Retain the completed child's output.");
+        var message = WorkMessage.Information("child.completed", "Retain the completed child's message.");
+        var running = CreateSnapshot(workerId, WorkerState.Running);
+        var final = CreateSnapshot(workerId, WorkerState.Completed) with { Output = output, Messages = [message] };
+        var handleCompletion = new TaskCompletionSource<WorkCompletion>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedHandleCompletion = new WorkCompletion(WorkCompletionStatus.Completed, final, output, [message]);
+        var store = new RecordingWorkflowStore();
+        var durableReads = 0;
+        store.DurableWorkerExistsHandler = _ =>
+        {
+            if (++durableReads == 1)
+            {
+                return true;
+            }
+            if (completionSource == "receipt")
+            {
+                Assert.True(run.RecordChildReceipt(new WorkflowChildReceipt(
+                    workerId, "dispatch", "sample.dispatch", WorkerState.Completed, DateTimeOffset.UtcNow, [message], output)));
+            }
+            else if (completionSource == "handle")
+            {
+                handleCompletion.SetResult(expectedHandleCompletion);
+            }
+            return false;
+        };
+        var snapshotReads = 0;
+        Task<WorkerSnapshot?> ReadSnapshot()
+        {
+            var read = ++snapshotReads;
+            return Task.FromResult<WorkerSnapshot?>(
+                (completionSource == "loop-snapshot" && read == 2) ||
+                (completionSource == "snapshot" && read == 3) ? final : running);
+        }
+        var session = new TestWorkSystemSession(
+            new DelegateQueueService((_, _, _, _) => throw new InvalidOperationException("No dispatch expected.")),
+            query: new DelegateQueryService(_ => ReadSnapshot()));
+        var executor = new DurableWorkflowExecutor(
+            "workflow-tests", CreateRegisteredWork, _ => session,
+            id => new TestWorkerHandle(WorkQueueOutcome.Accepted(id), id, handleCompletion.Task),
+            new WorkflowPersistenceCoordinator(store, "workflow-tests"),
+            getAuthoritativeWorker: authoritative ? (_, _) => ReadSnapshot() : null);
+        var wait = typeof(DurableWorkflowExecutor).GetMethod(
+            "WaitForWorkerCompletion", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+        var completion = await Assert.IsAssignableFrom<Task<WorkCompletion>>(
+            wait.Invoke(executor, [run, session, workerId, CancellationToken.None, null])).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(completionSource == "active" ? WorkCompletionStatus.NotFound : WorkCompletionStatus.Completed, completion.Status);
+        Assert.Equal(completionSource == "loop-snapshot" ? 1 : 2, durableReads);
+        if (completionSource == "active")
+        {
+            Assert.Null(completion.Output);
+            Assert.Contains(completion.Messages, item => item.Code == "workable.workflow.child.not_found");
+        }
+        else
+        {
+            Assert.Same(output, completion.Output);
+            if (completionSource == "receipt")
+            {
+                Assert.Null(completion.Worker);
+                Assert.Empty(completion.Messages);
+                Assert.True(run.TryGetChildReceipt(workerId, out var receipt));
+                Assert.Same(message, Assert.Single(receipt.Messages));
+            }
+            else
+            {
+                Assert.Same(message, Assert.Single(completion.Messages));
+            }
+            if (completionSource == "handle")
+            {
+                Assert.Same(expectedHandleCompletion, completion);
+            }
+            if (completionSource is "snapshot" or "loop-snapshot")
+            {
+                Assert.Same(final, completion.Worker);
+            }
+        }
+        Assert.Equal(WorkflowRunStatus.Running, run.GetStatus());
+    }
+
+    [Theory]
     [InlineData(true, WorkCompletionStatus.Completed)]
     [InlineData(false, WorkCompletionStatus.NotFound)]
     public async Task RecheckAuthoritativeStateWhenDurableChildStateDisappearsDuringObservation(
