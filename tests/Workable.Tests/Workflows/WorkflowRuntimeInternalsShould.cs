@@ -1827,8 +1827,10 @@ public sealed class WorkflowRuntimeInternalsShould
         var pause = await runtime.Execute(handle.RunId!.Value, WorkflowAction.Pause, pauseContext);
         await workerOperations.ExecutionStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var cancel = await runtime.Execute(handle.RunId.Value, WorkflowAction.Cancel, cancelContext);
+        var repeatedPause = await runtime.Execute(handle.RunId.Value, WorkflowAction.Pause, cancelContext);
 
         Assert.True(pause.IsAccepted);
+        Assert.True(repeatedPause.IsAccepted);
         Assert.Equal(WorkflowActionStatus.Invalid, cancel.Status);
         Assert.Contains(cancel.Messages, message => message.Code == "workable.workflow.run.pause_pending");
         if (isDurable)
@@ -1921,11 +1923,131 @@ public sealed class WorkflowRuntimeInternalsShould
         workerOperations.ReleaseExecution.TrySetResult();
         var completion = await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(5));
 
+        // Completion can be observed before the execution releases its action gate.
+        await runtime.WaitForExecutions(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
         Assert.Equal(WorkflowRunStatus.Canceled, completion.Status);
         Assert.Contains(sessionContexts, context =>
             context.Actor.Id == "first-cancel-operator" &&
             context.Description == "First accepted cancellation");
         Assert.DoesNotContain(sessionContexts, context => context.Actor.Id == "repeated-cancel-operator");
+        Assert.Equal(0, GetActionGateCount(runtime));
+    }
+
+    [Theory]
+    [InlineData(false, "Cancel", false, false, false)]
+    [InlineData(true, "Cancel", false, false, false)]
+    [InlineData(false, "Cancel", false, true, false)]
+    [InlineData(true, "Cancel", false, true, false)]
+    [InlineData(false, "Cancel", true, true, false)]
+    [InlineData(true, "Cancel", true, true, false)]
+    [InlineData(false, "Pause", false, false, false)]
+    [InlineData(true, "Pause", false, false, false)]
+    [InlineData(false, "Cancel", false, true, true)]
+    [InlineData(true, "Cancel", false, true, true)]
+    public async Task SettleInterruptedChildControlWithoutLosingContextOrFinalState(
+        bool isDurable,
+        string actionName,
+        bool rejectCancellation,
+        bool includeOperatorContext,
+        bool completedBeforeRetry)
+    {
+        var action = Enum.Parse<WorkflowAction>(actionName);
+        var childId = WorkerId.New();
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create(
+                "workflow.runtime.interrupted-control",
+                coordination: isDurable ? WorkflowCoordinationConfiguration.Durable : WorkflowCoordinationConfiguration.Default),
+            Dispatch("dispatch", "sample.dispatch"));
+        var startContext = WorkRequestContext.Create(WorkInvocationChannel.InProcess, new WorkActor("starter"));
+        var operatorContext = WorkRequestContext.Create(
+            WorkInvocationChannel.HttpApi, new WorkActor("cancel-operator"), description: "Keep this cancellation actor");
+        var run = WorkflowRunState.Create(workflow, startContext);
+        run.MarkStepCompleted("dispatch", [childId]);
+        var firstFailure = WorkMessage.Error("workflow.first_failure", "Already settled before cancellation retried.");
+        var workers = new InterruptingWorkerOperations(rejectCancellation, () =>
+        {
+            if (completedBeforeRetry)
+            {
+                Assert.True(run.TrySetCompletion(run.Fail([firstFailure])));
+            }
+        });
+        var store = new RawWorkflowPersistenceStore([]);
+        var sessionContexts = new List<WorkRequestContext>();
+        var runtime = CreateRuntime(
+            catalog: new WorkflowCatalog([workflow]),
+            persistenceStore: store,
+            systemName: "workflow-tests",
+            createSession: context =>
+            {
+                sessionContexts.Add(context);
+                return new TestWorkSystemSession(
+                    new DelegateQueueService((_, _, _, _) => throw new InvalidOperationException("No dispatch expected.")),
+                    workers,
+                    new DelegateQueryService(_ => Task.FromResult<WorkerSnapshot?>(CreateSnapshot(childId, WorkerState.Running))));
+            },
+            createWorkerHandle: id => new PendingWorkerHandle(id),
+            getRegisteredWork: CreateRegisteredWork);
+        var controlType = typeof(WorkflowRuntime).GetNestedType("WorkflowExecutionControl", BindingFlags.NonPublic)!;
+        using var control = (IDisposable)Activator.CreateInstance(controlType, [CancellationToken.None])!;
+        if (action == WorkflowAction.Pause)
+        {
+            controlType.GetMethod("RequestPause")!.Invoke(control, null);
+        }
+        else if (includeOperatorContext)
+        {
+            controlType.GetMethod("RequestCancelWithContext")!.Invoke(control, [operatorContext]);
+        }
+        else
+        {
+            controlType.GetMethod("RequestCancel")!.Invoke(control, null);
+        }
+        var execute = typeof(WorkflowRuntime).GetMethod(
+            "RunExecution", BindingFlags.Instance | BindingFlags.NonPublic, binder: null,
+            types: [typeof(WorkflowRunState), typeof(RegisteredWorkflow), controlType, typeof(bool), typeof(WorkAuthorizationSnapshot)],
+            modifiers: null)!;
+
+        var completion = await Assert.IsType<Task<WorkflowRunCompletion>>(
+            execute.Invoke(runtime, [run, workflow, control, false, null])).WaitAsync(TimeSpan.FromSeconds(5));
+
+        var expectedStatus = completedBeforeRetry ? WorkflowRunStatus.Failed
+            : action == WorkflowAction.Pause ? WorkflowRunStatus.Paused
+            : rejectCancellation ? WorkflowRunStatus.Blocked : WorkflowRunStatus.Canceled;
+        Assert.Equal(expectedStatus, completion.Status);
+        Assert.Equal(expectedStatus, run.GetStatus());
+        Assert.Equal(2, workers.Executions.Count);
+        Assert.All(workers.Executions, execution =>
+        {
+            Assert.Equal(childId, execution.WorkerId);
+            Assert.Equal(action == WorkflowAction.Pause ? WorkAction.Pause : WorkAction.Cancel, execution.Action);
+        });
+        var expectedContext = includeOperatorContext ? operatorContext : startContext;
+        var forwardedContexts = sessionContexts.Skip(1).Take(action == WorkflowAction.Pause ? 1 : 2).ToArray();
+        Assert.Equal(action == WorkflowAction.Pause ? 1 : 2, forwardedContexts.Length);
+        Assert.All(forwardedContexts, context =>
+        {
+            Assert.Equal(expectedContext.Actor, context.Actor);
+            Assert.Equal(expectedContext.Description, context.Description);
+        });
+        if (completedBeforeRetry)
+        {
+            Assert.Same(firstFailure, Assert.Single(completion.Messages));
+            Assert.Empty(store.UpsertedRuns);
+            Assert.Same(completion, await run.WaitForCompletion());
+        }
+        else if (isDurable)
+        {
+            Assert.Equal(expectedStatus, Assert.Single(store.UpsertedRuns).Status);
+        }
+        else
+        {
+            Assert.Empty(store.UpsertedRuns);
+        }
+        if (rejectCancellation)
+        {
+            Assert.Contains(completion.Messages, message => message.Code == "workable.workflow.child_cancel_rejected");
+            Assert.False(completion.IsFinal);
+        }
         Assert.Equal(0, GetActionGateCount(runtime));
     }
 
@@ -2083,8 +2205,10 @@ public sealed class WorkflowRuntimeInternalsShould
         Assert.Equal(WorkflowRunStatus.Canceled, run.ToSnapshot().Status);
     }
 
-    [Fact]
-    public async Task RejectControlWhenTheRegisteredWorkflowDisappearsOrTheExecutionIsOrphaned()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectControlWhenTheRegisteredWorkflowDisappearsOrTheExecutionIsOrphaned(bool requiresAuthorization)
     {
         var workflow = CreateWorkflow(
             WorkflowDefinition.Create("workflow.runtime.control.orphaned"),
@@ -2095,7 +2219,8 @@ public sealed class WorkflowRuntimeInternalsShould
             persistenceStore: null,
             systemName: null,
             createSession: _ => throw new NotSupportedException(),
-            createWorkerHandle: _ => throw new NotSupportedException());
+            createWorkerHandle: _ => throw new NotSupportedException(),
+            requiresAuthorization: requiresAuthorization);
         var missingDefinitionRun = WorkflowRunState.Create(workflow, requestContext);
         GetRuns(missingDefinitionRuntime).TryAdd(missingDefinitionRun.Id, missingDefinitionRun);
 
@@ -2118,8 +2243,16 @@ public sealed class WorkflowRuntimeInternalsShould
             WorkflowAction.Cancel,
             requestContext);
 
-        Assert.Equal(WorkflowActionStatus.Invalid, missingDefinition.Status);
-        Assert.Contains(missingDefinition.Messages, message => message.Code == "workable.workflow.definition.not_found");
+        Assert.Equal(requiresAuthorization ? WorkflowActionStatus.NotFound : WorkflowActionStatus.Invalid, missingDefinition.Status);
+        if (requiresAuthorization)
+        {
+            Assert.Null(missingDefinition.Run);
+            Assert.DoesNotContain(missingDefinition.Messages, message => message.Code == "workable.workflow.definition.not_found");
+        }
+        else
+        {
+            Assert.Contains(missingDefinition.Messages, message => message.Code == "workable.workflow.definition.not_found");
+        }
         Assert.Equal(WorkflowActionStatus.Invalid, orphaned.Status);
         Assert.Contains(orphaned.Messages, message => message.Code == "workable.workflow.run.not_executing");
     }
@@ -3050,10 +3183,11 @@ public sealed class WorkflowRuntimeInternalsShould
         Func<WorkRequestContext, IWorkSystemSession> createSession,
         Func<WorkerId, IWorkerHandle> createWorkerHandle,
         Func<WorkerId, CancellationToken, Task<WorkerSnapshot?>>? getAuthoritativeWorker = null,
-        Func<string, RegisteredWork?>? getRegisteredWork = null)
+        Func<string, RegisteredWork?>? getRegisteredWork = null,
+        bool requiresAuthorization = false)
         => new(
             systemName,
-            requiresAuthorization: false,
+            requiresAuthorization,
             catalog,
             getRegisteredWork ?? (_ => null),
             (requestContext, _) => ValueTask.FromResult(createSession(requestContext)),
@@ -3364,6 +3498,34 @@ public sealed class WorkflowRuntimeInternalsShould
             WorkerVersion worker,
             WorkerReconfiguration changes,
             CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+    }
+
+    private sealed class InterruptingWorkerOperations(bool rejectCancellation, Action onInterrupt) : IWorkerOperations
+    {
+        public List<(WorkerId WorkerId, WorkAction Action)> Executions { get; } = [];
+
+        public Task<WorkActionOutcome> Execute(WorkerVersion worker, WorkAction action, CancellationToken cancellationToken = default)
+        {
+            this.Executions.Add((worker.WorkerId, action));
+            if (this.Executions.Count == 1)
+            {
+                onInterrupt();
+                throw new OperationCanceledException("Child control interrupted during workflow cancellation.");
+            }
+
+            return Task.FromResult(rejectCancellation
+                ? WorkActionOutcome.Unauthorized(action, worker.WorkerId)
+                : WorkActionOutcome.Accepted(action, CreateSnapshot(worker.WorkerId, WorkerState.Canceled), []));
+        }
+
+        public Task<WorkActionOutcome> Execute(WorkerVersion worker, WorkerActionRequest request, CancellationToken cancellationToken = default)
+            => this.Execute(worker, request.Action, cancellationToken);
+
+        public Task<WorkerBulkActionOutcome> ExecuteAll(WorkAction action, WorkerBulkActionFilter? filter = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public Task<WorkActionOutcome> Reconfigure(WorkerVersion worker, WorkerReconfiguration changes, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
     }
 

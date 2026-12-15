@@ -85,37 +85,6 @@ public sealed class WorkSchedulingShould
         Assert.Equal(WorkScheduleCancellationStatus.NotFound, (await session.Schedules.Cancel(WorkScheduleId.New())).Status);
     }
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public async Task RequireOperateAllToCancelOrphansAndReadAllToReturnTheirDetails(bool canOperate, bool canRead)
-    {
-        var store = new InMemoryScheduleStore();
-        var record = ScheduleRecord("removed.definition", WorkScheduleTiming.Once(DateTimeOffset.UtcNow.AddHours(1)),
-            new WorkActor("creator"), WorkScheduleExecutionGrant.Unrestricted);
-        Assert.Equal(WorkScheduleStoreCreationStatus.Accepted, await store.Create(StoreRequest(record)));
-        var groups = new HashSet<string>();
-        if (canOperate) { groups.Add("operators"); }
-        if (canRead) { groups.Add("readers"); }
-        await using var provider = new ServiceCollection()
-            .AddSingleton<IWorkScheduleStore>(store)
-            .AddSingleton<IWorkAuthorizationGroupProvider>(new MutableGroupProvider(groups))
-            .AddWorkableSystem(builder => builder.RequireAuthorization().EnableScheduling()
-                .ConfigureAuthorization(authorization => authorization.AllowOperateAllWorkToGroups("operators").AllowReadAllWorkToGroups("readers")))
-            .BuildServiceProvider();
-        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
-        await system.Start();
-        var session = await system.CreateSession(WorkRequestContext.Create(WorkInvocationChannel.InProcess, new WorkActor("caller"), isAuthenticated: true));
-
-        var overview = await session.Schedules.GetOverview(new(record.Schedule.Id));
-        var outcome = await session.Schedules.Cancel(record.Schedule.Id);
-
-        Assert.Equal(canOperate ? WorkScheduleCancellationStatus.Accepted : WorkScheduleCancellationStatus.NotFound, outcome.Status);
-        Assert.Equal(canRead, overview.SelectedSchedule is not null);
-        Assert.Equal(canRead, outcome.Schedule is not null);
-        Assert.Equal(canOperate ? WorkScheduleStatus.Canceled : WorkScheduleStatus.Active, (await store.Get(new(null, record.Schedule.Id)))!.Schedule.Status);
-    }
-
     [Fact]
     public async Task DispatchOneTimeWorkByNameUsingTheLatestDefinition()
     {
@@ -2318,6 +2287,80 @@ public sealed class WorkSchedulingShould
         Assert.Empty(WorkScheduleTimingCalculator.GetUpcomingCronOccurrences(fallBack, 0));
         Assert.Null(WorkScheduleTimingCalculator.GetInitialRunAt(
             WorkScheduleTiming.Cron("not cron", startsAt: DateTimeOffset.UtcNow)));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task KeepOrphanedScheduleReadAndCancellationPermissionsIndependent(bool canOperate, bool canRead)
+    {
+        var store = new InMemoryScheduleStore();
+        var record = ScheduleRecord(
+            "removed.definition", WorkScheduleTiming.Once(DateTimeOffset.UtcNow.AddHours(1)),
+            new WorkActor("creator"), WorkScheduleExecutionGrant.Unrestricted, WorkInput.FromValue("protected input"));
+        Assert.Equal(WorkScheduleStoreCreationStatus.Accepted, await store.Create(StoreRequest(record)));
+        var groups = new HashSet<string>();
+        if (canOperate) { groups.Add("operators"); }
+        if (canRead) { groups.Add("readers"); }
+        await using var provider = new ServiceCollection()
+            .AddSingleton<IWorkScheduleStore>(store)
+            .AddSingleton<IWorkAuthorizationGroupProvider>(new MutableGroupProvider(groups))
+            .AddWorkableSystem(builder => builder.RequireAuthorization().EnableScheduling()
+                .ConfigureAuthorization(authorization => authorization
+                    .AllowOperateAllWorkToGroups("operators").AllowReadAllWorkToGroups("readers")))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var session = await system.CreateSession(WorkRequestContext.Create(
+            WorkInvocationChannel.InProcess, new WorkActor("caller"), isAuthenticated: true));
+
+        Assert.Equal(canRead, await session.Schedules.Get(record.Schedule.Id) is not null);
+        Assert.Equal(canRead ? 1 : 0, (await session.Schedules.List()).Schedules.Count);
+        Assert.Equal(canRead ? 1 : 0, (await session.Schedules.ListUpcoming()).Schedules.Count);
+        var overview = await session.Schedules.GetOverview(new(record.Schedule.Id));
+        var canceled = await session.Schedules.Cancel(record.Schedule.Id);
+        var stored = Assert.IsType<WorkSchedulePersistenceRecord>(await store.Get(new(null, record.Schedule.Id)));
+
+        Assert.Equal(canRead, overview.SelectedSchedule is not null);
+        Assert.Equal(canOperate ? WorkScheduleCancellationStatus.Accepted : WorkScheduleCancellationStatus.NotFound, canceled.Status);
+        Assert.Equal(canOperate && canRead, canceled.Schedule is not null);
+        Assert.Equal(canOperate ? WorkScheduleStatus.Canceled : WorkScheduleStatus.Active, stored.Schedule.Status);
+        Assert.Equal(canOperate ? "caller" : null, stored.Schedule.CanceledBy?.Id);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreserveOptionalTypedScheduleInputThroughAuthorization(bool hasInput)
+    {
+        var store = new InMemoryScheduleStore();
+        await using var provider = new ServiceCollection()
+            .AddSingleton<IWorkScheduleStore>(store)
+            .AddSingleton<IWorkAuthorizationGroupProvider>(new MutableGroupProvider(new HashSet<string> { "runners" }))
+            .AddWorkableSystem(builder => builder.RequireAuthorization().EnableScheduling()
+                .AddWork(WorkDefinition.Create("authorized.typed-input"), (_, _, _) => Task.FromResult(WorkExecutionResult.Success()),
+                    configure: null, authorize: authorization => authorization.AllowQueueToGroups("runners")))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var session = await system.CreateSession(WorkRequestContext.Create(
+            WorkInvocationChannel.InProcess, new WorkActor("caller"), isAuthenticated: true));
+        var input = hasInput ? new ScheduleAuthorizationInput("payload") : null;
+
+        var created = await session.Schedules.Create(
+            "authorized.typed-input", input, WorkScheduleTiming.Once(DateTimeOffset.UtcNow.AddHours(1)));
+
+        Assert.Equal(WorkScheduleCreationStatus.Accepted, created.Status);
+        var schedule = Assert.IsType<WorkScheduleSnapshot>(created.Schedule);
+        var stored = Assert.IsType<WorkSchedulePersistenceRecord>(await store.Get(new(null, schedule.Id)));
+        Assert.Equal(hasInput, stored.Schedule.Input is not null);
+        if (hasInput)
+        {
+            Assert.Equal(input, stored.Schedule.Input!.ToValue<ScheduleAuthorizationInput>());
+        }
+        Assert.Equal("caller", stored.RequestContext.Actor.Id);
     }
 
     private static async Task<WorkScheduleOccurrence> WaitForOccurrence(
