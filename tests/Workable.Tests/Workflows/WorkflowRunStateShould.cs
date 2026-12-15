@@ -45,6 +45,32 @@ public sealed class WorkflowRunStateShould
     }
 
     [Fact]
+    public void PreserveFinalCancellationWhenLatePauseAndCompletionRequestsArrive()
+    {
+        var changes = 0;
+        var run = WorkflowRunState.Create(
+            CreateWorkflow(WorkflowDefinition.Create("workflow.late-control-after-cancel")),
+            WorkRequestContext.Create(WorkInvocationChannel.InProcess),
+            onChanged: () => changes++);
+        var canceled = run.Cancel();
+        var completedAt = canceled.Run!.CompletedAt;
+
+        var latePause = run.Pause([WorkMessage.Error("late.pause", "Must not replace cancellation.")]);
+        var repeatedCancel = run.Cancel();
+        var lateCompletion = run.Complete();
+        var lateFailure = run.CreateFinalCompletion(WorkflowRunStatus.Failed, [WorkMessage.Error("late.failure", "Too late.")]);
+
+        Assert.All(new[] { latePause, repeatedCancel, lateCompletion, lateFailure }, completion =>
+        {
+            Assert.Equal(WorkflowRunStatus.Canceled, completion.Status);
+            Assert.Equal(completedAt, completion.Run!.CompletedAt);
+            Assert.Empty(completion.Messages);
+        });
+        Assert.Equal(WorkflowRunStatus.Canceled, run.GetStatus());
+        Assert.Equal(1, changes);
+    }
+
+    [Fact]
     public void RejectNonFinalStagedCompletions()
     {
         var workflow = CreateWorkflow(WorkflowDefinition.Create("workflow.invalid-staged-completion"));
@@ -86,6 +112,26 @@ public sealed class WorkflowRunStateShould
         Assert.NotEqual(
             WorkflowDefinitionFingerprint.Create(continueWorkflow),
             WorkflowDefinitionFingerprint.Create(blockWorkflow));
+    }
+
+    [Fact]
+    public void IncludeBusinessKeysAndNormalizeOptionalIdentifiersInDefinitionFingerprint()
+    {
+        var definition = WorkflowDefinition.Create("workflow.input-fingerprint");
+        string Fingerprint(WorkInput input)
+            => WorkflowDefinitionFingerprint.Create(CreateWorkflow(definition, Dispatch("dispatch", "sample.dispatch", input)));
+        var input = WorkInput.FromJson("{}");
+        var original = Fingerprint(input);
+        var withSubject = input.WithSubject(new WorkSubjectId("order", "42"));
+        var withConcurrency = input.WithConcurrencyKey(new WorkConcurrencyKey("account", "73"));
+
+        Assert.NotEqual(original, Fingerprint(withSubject));
+        Assert.NotEqual(original, Fingerprint(withConcurrency));
+        Assert.NotEqual(Fingerprint(withSubject), Fingerprint(withConcurrency));
+        Assert.Equal(original, Fingerprint(input with { Identifiers = new HashSet<WorkIdentifier>() }));
+        Assert.Equal(
+            Fingerprint(input with { Identifiers = new HashSet<WorkIdentifier> { new("tag", "b"), new("tag", "a") } }),
+            Fingerprint(input with { Identifiers = new HashSet<WorkIdentifier> { new("tag", "a"), new("tag", "b") } }));
     }
 
     [Fact]
@@ -164,6 +210,9 @@ public sealed class WorkflowRunStateShould
         Assert.Equal(1, replacementPage.TotalCount);
         Assert.Empty(removedPage.WorkerIds);
         Assert.Equal(0, removedPage.TotalCount);
+        var missingStep = run.GetStepWorkerIdsPage("missing", new HashSet<string>(["email"]), 0, 10);
+        Assert.Empty(missingStep.WorkerIds);
+        Assert.Equal(0, missingStep.TotalCount);
     }
 
     [Fact]
