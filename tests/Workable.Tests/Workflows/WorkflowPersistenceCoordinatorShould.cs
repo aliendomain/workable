@@ -394,6 +394,34 @@ public sealed class WorkflowPersistenceCoordinatorShould
     }
 
     [Fact]
+    public async Task ApplyInMemoryCompletionWithoutCreatingPersistenceSnapshotsWhenNoStoreExists()
+    {
+        var coordinator = new WorkflowPersistenceCoordinator(null, "workflow-persistence-tests");
+        var run = CreateRun("workflow-persistence-tests", "workflow.without-store");
+        var snapshotsCreated = 0;
+        var appliedStatus = WorkflowRunStatus.Running;
+        WorkflowRunPersistenceRecord CreateSnapshot()
+        {
+            snapshotsCreated++;
+            return run;
+        }
+
+        await coordinator.Initialize(
+            [WorkflowDefinition.Create("workflow.without-store", coordination: WorkflowCoordinationConfiguration.Durable)],
+            CancellationToken.None);
+        await coordinator.UpsertRun(run.RunId, CreateSnapshot, CancellationToken.None);
+        await coordinator.UpsertRun(run.RunId, CreateSnapshot, transaction: null, CancellationToken.None);
+        await coordinator.UpsertRunAndApply(
+            run.RunId, CreateSnapshot, () => appliedStatus = WorkflowRunStatus.Canceled, CancellationToken.None);
+        var retainedWorkers = await coordinator.DurableWorkersExist([WorkerId.New()], CancellationToken.None);
+
+        Assert.False(coordinator.IsAvailable);
+        Assert.Equal(0, snapshotsCreated);
+        Assert.Equal(WorkflowRunStatus.Canceled, appliedStatus);
+        Assert.Empty(retainedWorkers);
+    }
+
+    [Fact]
     public async Task ExecuteTransactionWithoutStoreUsesDefaultOptionsAndNullTransaction()
     {
         var coordinator = new WorkflowPersistenceCoordinator(

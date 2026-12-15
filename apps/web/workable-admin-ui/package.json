@@ -39,7 +39,6 @@
     "typescript": "^5"
   },
   "overrides": {
-    "minimatch@^10": "11.0.5",
     "postcss": "8.5.25"
   }
 }
