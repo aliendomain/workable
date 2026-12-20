@@ -1036,7 +1036,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
     private TimeSpan ReaderPollInterval
         => TimeSpan.FromTicks(Interlocked.Read(ref this.readerPollIntervalTicks));
 
-    private void HandleLostLeases(IReadOnlyList<WorkQueueDurabilityLease> lostLeases)
+    internal void HandleLostLeases(IReadOnlyList<WorkQueueDurabilityLease> lostLeases)
     {
         var removedCount = 0;
         foreach (var lostLease in lostLeases.Where(this.RemoveLeaseIfCurrent))

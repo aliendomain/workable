@@ -18,6 +18,7 @@ internal sealed class WorkerOperations :
     private readonly WorkerEventPublisher workerEvents;
     private readonly WorkerIterationTransitionCoordinator iterationTransitions;
     private readonly ConfiguredWorkerExecutionStrategy executionStrategy;
+    private readonly WorkerExecutionCompletionRecorder completionRecorder;
     private readonly ConcurrentDictionary<WorkerId, WorkerRecord> workers = [];
     private readonly WorkerIndex index = new();
     private readonly WorkerPersistenceCoordinator persistence;
@@ -130,19 +131,19 @@ internal sealed class WorkerOperations :
             new WorkExceptionClassifierChain(systemExceptionClassifiers, globalExceptionClassifiers, this.logger),
             this.logger);
         var attemptRunner = new WorkerExecutionAttemptRunner(invoker, exceptionHandler);
-        var completionRecorder = new WorkerExecutionCompletionRecorder(this.workerEvents);
+        this.completionRecorder = new WorkerExecutionCompletionRecorder(this.workerEvents);
         this.iterationTransitions = new WorkerIterationTransitionCoordinator(this.workerEvents);
         var runOnce = new RunOnceWorkerExecutionStrategy(
             attemptRunner,
-            completionRecorder);
+            this.completionRecorder);
         var transientRetry = new TransientRetryWorkerExecutionStrategy(
             attemptRunner,
-            completionRecorder,
+            this.completionRecorder,
             this.workerEvents,
             this.iterationTransitions);
         var recurring = new RecurringWorkerExecutionStrategy(
             attemptRunner,
-            completionRecorder,
+            this.completionRecorder,
             this.workerEvents,
             this.iterationTransitions);
         this.executionStrategy = new ConfiguredWorkerExecutionStrategy(runOnce, transientRetry, recurring);
@@ -687,6 +688,11 @@ internal sealed class WorkerOperations :
         {
             return await this.ApplyWorkerAction(record, worker, request, requestContext, cancellationToken);
         }
+        catch (WorkQueueDurabilityLeaseLostException error)
+        {
+            this.persistence.HandleLostLeases(error);
+            throw;
+        }
         finally
         {
             record.LifecycleLock.Release();
@@ -694,7 +700,7 @@ internal sealed class WorkerOperations :
     }
 
     private async Task<WorkActionOutcome> ApplyWorkerAction(WorkerRecord record, WorkerVersion worker,
-        WorkerActionRequest request, WorkRequestContext requestContext, CancellationToken cancellationToken, bool expire = false)
+        WorkerActionRequest request, WorkRequestContext requestContext, CancellationToken cancellationToken, bool fromDeadline = false)
     {
         var action = request.Action;
         var storedRequestContext = CreateStoredActionRequestContext(requestContext, request);
@@ -717,7 +723,7 @@ internal sealed class WorkerOperations :
             action == WorkAction.Cancel && record.State == WorkerState.Suspended;
         if (decision)
         {
-            outcome = await record.Decide(request, worker.Revision, requestContext, this.approvalHistory, cancellationToken, expire);
+            outcome = await record.Decide(request, worker.Revision, requestContext, this.approvalHistory, cancellationToken, fromDeadline);
         }
         else if (action == WorkAction.Purge)
         {
@@ -750,9 +756,9 @@ internal sealed class WorkerOperations :
                 {
                     State = state, Revision = record.Revision, Sequence = record.StateSequence, DueAt = null,
                     Retry = action == WorkAction.Start ? 0 : record.Recovery.Retry,
-                }, null, action.ToString(), CancellationToken.None);
+                }, null, action.ToString(), CancellationToken.None, this.GetSystemExecutionLifetimeToken());
             }
-            catch
+            catch when (!fromDeadline)
             {
                 // Never let an executor proceed after a failed manual start.
                 this.InterruptWorker(record, WorkInterruptionReason.LeaseLost);
@@ -868,6 +874,11 @@ internal sealed class WorkerOperations :
             {
                 await record.SaveConfiguration();
             }
+        }
+        catch (WorkQueueDurabilityLeaseLostException error)
+        {
+            this.persistence.HandleLostLeases(error);
+            throw;
         }
         finally
         {
@@ -1244,7 +1255,17 @@ internal sealed class WorkerOperations :
             worker.LifecycleLock.Release();
         }
 
-        var completion = await this.executionStrategy.Execute(worker, cancellationToken);
+        WorkCompletion completion;
+        try
+        {
+            completion = await this.executionStrategy.Execute(worker, cancellationToken);
+        }
+        catch (WorkQueueDurabilityLeaseLostException error)
+        {
+            this.persistence.HandleLostLeases(error);
+            completion = this.completionRecorder.CompleteCancellation(worker);
+        }
+
         if (completion.Status == WorkCompletionStatus.Suspended)
         {
             this.ScheduleExpiry(worker);
@@ -1725,13 +1746,13 @@ internal sealed class WorkerOperations :
                 {
                     await this.ApplyWorkerAction(worker, worker.ToSnapshot().Version,
                         new WorkerActionRequest(WorkAction.Cancel, "Expired"),
-                        WorkRequestContext.Create(WorkInvocationChannel.InProcess), token, expire: true);
+                        WorkRequestContext.Create(WorkInvocationChannel.InProcess), token, fromDeadline: true);
                 }
                 else
                 {
                     await this.ApplyWorkerAction(worker, worker.ToSnapshot().Version,
                         new WorkerActionRequest(WorkAction.Push, "Scheduled delay elapsed"),
-                        WorkRequestContext.Create(WorkInvocationChannel.InProcess), token);
+                        WorkRequestContext.Create(WorkInvocationChannel.InProcess), token, fromDeadline: true);
                 }
             }
             finally
@@ -1741,6 +1762,10 @@ internal sealed class WorkerOperations :
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+        }
+        catch (WorkQueueDurabilityLeaseLostException error)
+        {
+            this.persistence.HandleLostLeases(error);
         }
         catch (Exception ex)
         {

@@ -1530,20 +1530,31 @@ public sealed partial class DurableQueueTests
 
         internal Dictionary<WorkerId, WorkRecovery> Recovery { get; } = [];
         internal List<WorkApprovalRecord> Decisions { get; } = [];
+        internal Action<WorkQueueDurabilityLease, WorkRecovery, bool>? OnLifecycleWrite { get; init; }
+        internal Action? OnLifecycleRead { get; set; }
 
         public Task<WorkRecovery?> Load(WorkQueueDurabilityLease lease, CancellationToken token)
-            => Task.FromResult(this.Recovery.GetValueOrDefault(lease.WorkerId));
+        {
+            lock (this.sync)
+            {
+                this.OnLifecycleRead?.Invoke();
+                return Task.FromResult(this.Recovery.GetValueOrDefault(lease.WorkerId));
+            }
+        }
 
         public Task Save(WorkQueueDurabilityLease lease, WorkRecovery next, WorkApprovalRecord? audit, CancellationToken token)
         {
             lock (this.sync)
             {
+                this.OnLifecycleWrite?.Invoke(lease, next, false);
                 Assert.Equal((this.Recovery.GetValueOrDefault(lease.WorkerId)?.Generation ?? 0) + 1, next.Generation);
                 this.Recovery[lease.WorkerId] = next;
                 if (audit is not null)
                 {
                     this.Decisions.Add(audit);
                 }
+
+                this.OnLifecycleWrite?.Invoke(lease, next, true);
             }
 
             return Task.CompletedTask;

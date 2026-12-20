@@ -15,7 +15,11 @@ public sealed record WorkRecovery(
     WorkSuspension? Suspension = null,
     WorkResolution? Resolution = null,
     int Version = 1,
-    WorkerReconfiguration? Configuration = null);
+    WorkerReconfiguration? Configuration = null)
+{
+    /// <summary>Identifies a lifecycle transition across retries. Persist and return unchanged with its generation.</summary>
+    public Guid? WriteId { get; init; }
+}
 
 /// <summary>Immutable audit record for a resolution. Stored independently of the live queue.</summary>
 public sealed record WorkApprovalRecord(
@@ -33,7 +37,7 @@ public sealed record WorkApprovalRecord(
 /// <summary>Optional durable worker storage. Implementations must fence writes with the lease and expected generation.</summary>
 public interface IWorkLifecycleStore
 {
-    /// <summary>Reads the current version under the claim.</summary>
+    /// <summary>Reads the current version under the claim. Reject an expired or replaced lease, including during write reconciliation.</summary>
     Task<WorkRecovery?> Load(WorkQueueDurabilityLease lease, CancellationToken cancellationToken);
 
     /// <summary>Atomically stores the next version and an optional immutable audit record.</summary>

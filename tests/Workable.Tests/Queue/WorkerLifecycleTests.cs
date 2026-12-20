@@ -145,10 +145,17 @@ public sealed partial class DurableQueueTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task LifecycleRestoresDueTimeAndRemainingAttemptBudget(bool retry)
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task LifecycleRestoresDueTimeAndRemainingAttemptBudget(bool retry, bool? faultAfterCommit = null)
     {
-        var store = new InMemoryDurableQueueStore();
+        var fault = faultAfterCommit.HasValue ? new WriteFault(WorkerState.Running, faultAfterCommit.Value) : null;
+        var store = new InMemoryDurableQueueStore
+        {
+            OnLifecycleWrite = (lease, next, committed) => fault?.Observe(lease, next, committed),
+        };
         var calls = 0;
+        var resumed = new TaskCompletionSource<DateTimeOffset>(TaskCreationOptions.RunContinuationsAsynchronously);
         var interval = TimeSpan.FromMilliseconds(950);
         var system = LifecycleSystem(store, (context, _, _) =>
         {
@@ -157,7 +164,10 @@ public sealed partial class DurableQueueTests
                 context.Fail("test.transient", "Try again", transient: true);
             }
 
-            Interlocked.Increment(ref calls);
+            if (Interlocked.Increment(ref calls) == 2)
+            {
+                resumed.TrySetResult(DateTimeOffset.UtcNow);
+            }
             return Task.FromResult(WorkExecutionResult.Success());
         }, config =>
         {
@@ -183,8 +193,12 @@ public sealed partial class DurableQueueTests
         var restored = RequiredWorker(await system.Query.Worker(id));
         Assert.Equal(before.DueAt, restored.NextRunAt);
         Assert.Equal(1, calls);
-        await TestEventually.Until(() => Volatile.Read(ref calls) == 2, "Expected the saved due time to resume work.", timeout: TimeSpan.FromSeconds(5));
-        Assert.True(DateTimeOffset.UtcNow >= before.DueAt);
+        Assert.True(await resumed.Task.WaitAsync(TimeSpan.FromSeconds(5)) >= before.DueAt);
+        if (fault is not null)
+        {
+            Assert.NotNull(fault.FailedWrite);
+            Assert.Equal(fault.FailedWrite, Assert.Single(fault.Writes, write => write.State == WorkerState.Running));
+        }
         await system.WaitForWorkerState(id, retry ? WorkerState.Failed : WorkerState.Waiting);
         var final = RequiredWorker(await system.Query.Worker(id));
         Assert.Equal(2L, final.LastIterationSequence);
@@ -192,13 +206,22 @@ public sealed partial class DurableQueueTests
         await system.Stop();
     }
 
-    [Fact]
-    public async Task LifecycleInterruptedManualStartResumesFromLatestCheckpoint()
+    [Theory]
+    [InlineData(null)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LifecycleInterruptedManualStartResumesFromLatestCheckpoint(bool? afterCommit)
     {
-        var store = new InMemoryDurableQueueStore();
+        var fault = afterCommit.HasValue ? new WriteFault(WorkerState.Running, afterCommit.Value) : null;
+        var store = new InMemoryDurableQueueStore
+        {
+            OnLifecycleWrite = (lease, next, committed) => fault?.Observe(lease, next, committed),
+        };
+        var attempts = 0;
         var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var system = LifecycleSystem(store, async (context, _, token) =>
         {
+            Interlocked.Increment(ref attempts);
             if (await context.Checkpoints.Load<int>(token) == 0)
             {
                 await context.Checkpoints.Save(91, token);
@@ -215,10 +238,16 @@ public sealed partial class DurableQueueTests
         var initial = RequiredWorker(await system.Query.Worker(id));
         await system.Workers.Execute(initial.Version, WorkAction.Start);
         await saved.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        if (fault is not null)
+        {
+            Assert.NotNull(fault.FailedWrite);
+        }
+        Assert.Equal("91", store.Recovery[id].Checkpoint);
         await system.Stop();
         store.Requeue(id);
         await system.Start();
         await system.WaitForWorkerState(id, WorkerState.Completed);
+        Assert.Equal(2, attempts);
         await system.Stop();
     }
 

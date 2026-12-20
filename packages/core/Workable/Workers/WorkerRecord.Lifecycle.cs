@@ -7,6 +7,7 @@ internal sealed partial class WorkerRecord
     private IWorkLifecycleStore? lifecycleStore;
     private WorkQueueDurabilityLease? lifecycleLease;
     private WorkRecovery recovery = new();
+    private CancellationToken systemLifetime;
     private static readonly System.Diagnostics.Metrics.Meter LifecycleMeter = new("Workable.Workers");
     private static readonly System.Diagnostics.Metrics.Counter<long> Changes = LifecycleMeter.CreateCounter<long>("workable.worker.lifecycle.changes");
 
@@ -31,7 +32,8 @@ internal sealed partial class WorkerRecord
     internal bool HasRecoveredDelay { get; private set; }
     internal WorkRecovery Recovery => Volatile.Read(ref this.recovery);
 
-    internal async Task Recover(IWorkLifecycleStore? store, WorkQueueDurabilityLease lease, CancellationToken token, WorkRecovery? claimed = null)
+    internal async Task Recover(IWorkLifecycleStore? store, WorkQueueDurabilityLease lease, CancellationToken token,
+        WorkRecovery? claimed = null, CancellationToken systemLifetime = default)
     {
         var policy = this.Configuration.Lifecycle;
         if (store is null)
@@ -44,6 +46,7 @@ internal sealed partial class WorkerRecord
             return;
         }
 
+        this.systemLifetime = systemLifetime;
         this.lifecycleStore = store;
         this.lifecycleLease = lease;
         var saved = claimed ?? await store.Load(lease, token);
@@ -62,13 +65,13 @@ internal sealed partial class WorkerRecord
         {
             var request = new WorkSuspension(Guid.NewGuid(), this.RequestContext.Description ?? this.Work.Definition.Name,
                 true, this.CreatedAt, this.CreatedAt + policy.ApprovalLifetime);
-            await this.Commit(this.recovery with { State = WorkerState.Suspended, Suspension = request }, null, "requested", token);
+            await this.Commit(this.recovery with { State = WorkerState.Suspended, Suspension = request }, null, "requested", token, token);
         }
 
         if (saved?.State is WorkerState.Paused or WorkerState.Suspended && this.Configuration.Coordination.IsConcurrencyEnabled)
         {
             // A fresh queue claim reserved execution capacity. A held worker must relinquish it.
-            await this.Commit(saved, null, "held", token);
+            await this.Commit(saved, null, "held", token, token);
         }
 
         var current = this.recovery;
@@ -100,7 +103,7 @@ internal sealed partial class WorkerRecord
         return this.Commit(this.Recovery with
         {
             Configuration = settings, Revision = this.Revision, Sequence = this.StateSequence,
-        }, null, "reconfigured", CancellationToken.None);
+        }, null, "reconfigured", CancellationToken.None, this.systemLifetime);
     }
 
     internal Task<bool> ReserveExecution(CancellationToken token)
@@ -108,12 +111,80 @@ internal sealed partial class WorkerRecord
             ? this.lifecycleStore!.TryReserveExecution(this.lifecycleLease!, token)
             : Task.FromResult(true);
 
-    internal async Task Commit(WorkRecovery next, WorkApprovalRecord? audit, string operation, CancellationToken token)
+    internal bool OwnsLifecycleLease(WorkQueueDurabilityLeaseLostException error)
+        => this.lifecycleLease is { } lease && error.Leases.Any(l => l.WorkerId == this.Id && l.LeaseId == lease.LeaseId);
+
+    internal async Task Commit(WorkRecovery next, WorkApprovalRecord? audit, string operation, CancellationToken token,
+        CancellationToken? retryUntil = null)
     {
-        next = next with { Generation = checked(this.Recovery.Generation + 1) };
-        await this.lifecycleStore!.Save(this.lifecycleLease!, next, audit, token);
+        next = next with { Generation = checked(this.Recovery.Generation + 1), WriteId = Guid.NewGuid() };
+        await this.SaveTransition(next, audit, token, retryUntil);
         Volatile.Write(ref this.recovery, next);
         Changes.Add(1, new KeyValuePair<string, object?>("operation", operation));
+    }
+
+    // The lifecycle lock protects the entire transition, including its already projected audit record.
+    private async Task SaveTransition(WorkRecovery next, WorkApprovalRecord? audit,
+        CancellationToken token, CancellationToken? retryUntil)
+    {
+        var store = this.lifecycleStore!;
+        var lease = this.lifecycleLease!;
+        var lifetime = retryUntil ?? this.systemLifetime;
+        var delayMs = 100;
+        while (true)
+        {
+            try
+            {
+                await store.Save(lease, next, audit, token);
+                return;
+            }
+            catch (Exception error) when (CanReconcile(error))
+            {
+                // A timeout can occur on either side of COMMIT. Retry reads until the result is known.
+                WorkRecovery? saved;
+                while (true)
+                {
+                    Changes.Add(1, new KeyValuePair<string, object?>("operation", "retrying_save"));
+                    await Task.Delay(delayMs, lifetime);
+                    delayMs = Math.Min(delayMs * 2, 5000);
+                    try
+                    {
+                        saved = await store.Load(lease, lifetime);
+                        break;
+                    }
+                    catch (Exception readError) when (CanReconcile(readError))
+                    {
+                        lifetime.ThrowIfCancellationRequested();
+                    }
+                }
+
+                if (saved?.Generation == next.Generation && saved.WriteId == next.WriteId)
+                {
+                    return;
+                }
+
+                if ((saved?.Generation ?? 0) != next.Generation - 1)
+                {
+                    throw new WorkQueueDurabilityLeaseLostException(lease);
+                }
+
+                // A caller must resubmit an uncommitted review for fresh identity, revision and deadline checks.
+                if (!retryUntil.HasValue)
+                {
+                    throw;
+                }
+
+                lifetime.ThrowIfCancellationRequested();
+                token.ThrowIfCancellationRequested();
+                if (!token.CanBeCanceled)
+                {
+                    token = lifetime;
+                }
+            }
+        }
+
+        static bool CanReconcile(Exception exception) => exception is not
+            (WorkQueueDurabilityLeaseLostException or OutOfMemoryException or StackOverflowException or AccessViolationException);
     }
 
     internal async Task PersistProgress(WorkerState state, int retry, int failures, CancellationToken token, DateTimeOffset? due = null)
@@ -142,7 +213,7 @@ internal sealed partial class WorkerRecord
             }
 
             // Once a boundary starts committing, finish it even if shutdown cancels the attempt.
-            await this.Commit(next, null, state.ToString(), CancellationToken.None);
+            await this.Commit(next, null, state.ToString(), CancellationToken.None, token);
         }
         finally
         {
@@ -169,7 +240,7 @@ internal sealed partial class WorkerRecord
                 CheckpointAt = payload is null ? this.Recovery.CheckpointAt : DateTimeOffset.UtcNow,
                 Iteration = this.iterationSequence, Retry = 0, DueAt = null,
             };
-            await this.Commit(next, null, "suspended", token);
+            await this.Commit(next, null, "suspended", token, token);
             // Completion publishes the suspended state together with the finished iteration.
         }
         finally
@@ -218,7 +289,7 @@ internal sealed partial class WorkerRecord
         var audit = pending.IsApproval
             ? this.CreateApprovalRecord(history, pending, decision, actor.Actor, request.Reason, now)
             : null;
-        await this.Commit(next, audit, decision, token);
+        await this.Commit(next, audit, decision, token, expire ? token : null);
         lock (this.sync)
         {
             this.ApplyAcceptedTransitionLocked(WorkerStateTransition.Accepted(action, WorkerState.Suspended, state));

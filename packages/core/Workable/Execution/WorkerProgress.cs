@@ -59,7 +59,7 @@ internal sealed class WorkerProgress(WorkerRecord worker, CancellationToken exec
         {
             this.CheckAccess();
             var next = worker.Recovery with { Checkpoint = json, CheckpointAt = json is null ? null : DateTimeOffset.UtcNow };
-            await worker.Commit(next, null, "checkpoint", token);
+            await worker.Commit(next, null, "checkpoint", token, execution);
         }
         finally
         {

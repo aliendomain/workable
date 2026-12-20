@@ -40,6 +40,7 @@ internal interface IWorkerPersistenceCoordinator
 internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinator
 {
     private readonly IWorkLifecycleStore? lifecycle;
+    private readonly Func<CancellationToken> getSystemExecutionToken;
     private readonly Lock sync = new();
     private readonly WorkSystemCatalog catalog;
     private readonly ConcurrentDictionary<WorkerId, WorkerRecord> workers;
@@ -73,6 +74,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
         ArgumentNullException.ThrowIfNull(durabilityOptions);
 
         this.lifecycle = persistenceStore as IWorkLifecycleStore;
+        this.getSystemExecutionToken = getSystemExecutionToken;
         this.catalog = catalog;
         this.workers = workers;
         this.idempotencyDiagnostics = idempotencyDiagnostics;
@@ -237,7 +239,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             updatedAt: entry.CreatedAt,
             workflowProvenance: entry.WorkflowProvenance);
 
-        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, entry.Recovery);
+        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, entry.Recovery, this.getSystemExecutionToken());
         bool shouldScheduleStart;
         bool shouldDrainQueuedWorkers;
         lock (this.sync)
@@ -266,6 +268,9 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             shouldScheduleStart,
             shouldDrainQueuedWorkers);
     }
+
+    public void HandleLostLeases(WorkQueueDurabilityLeaseLostException error)
+        => this.durability.HandleLostLeases(error.Leases);
 
     public void SignalAccepted(WorkerRecord worker)
         => this.durability.SignalAccepted(worker);
@@ -339,7 +344,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             entry.FailedAt,
             entry.WorkflowProvenance);
 
-        await record.Recover(this.lifecycle, entry.Lease, cancellationToken);
+        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, systemLifetime: this.getSystemExecutionToken());
         lock (this.sync)
         {
             if (this.workers.ContainsKey(entry.Lease.WorkerId))

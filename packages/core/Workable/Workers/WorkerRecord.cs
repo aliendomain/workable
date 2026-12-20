@@ -526,13 +526,24 @@ internal sealed partial class WorkerRecord(
     public async Task WaitForRecurrenceInterval(TimeSpan interval, CancellationToken cancellationToken)
     {
         Task signal;
+        DateTimeOffset due;
         lock (this.sync)
         {
             signal = this.recurrenceWaitSignal.Task;
+            due = this.nextRunAt ?? DateTimeOffset.UtcNow + interval;
         }
 
-        var delay = Task.Delay(interval, cancellationToken);
-        await await Task.WhenAny(signal, delay);
+        // Storage recovery can consume part or all of the delay. A push can still wake the worker early.
+        while (due > DateTimeOffset.UtcNow)
+        {
+            var remaining = Math.Clamp((due - DateTimeOffset.UtcNow).TotalMilliseconds, 1, 86400000);
+            if (await Task.WhenAny(signal, Task.Delay(TimeSpan.FromMilliseconds(remaining), cancellationToken)) == signal)
+            {
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+        }
     }
 
     public bool TryBeginNextRecurringIteration()

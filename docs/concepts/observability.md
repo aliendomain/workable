@@ -1,6 +1,6 @@
 # Work Observability
 
-The [durable worker lifecycle](../guides/configuration/worker-lifecycle.md) adds restored and suspended worker events, per-decision action events and the `workable.worker.lifecycle.changes` counter. Use the audit API for retained decisions.
+The [durable worker lifecycle](../guides/configuration/worker-lifecycle.md) adds restored and suspended worker events, per-decision action events and the `workable.worker.lifecycle.changes` counter. The `operation=retrying_save` series counts verification attempts after lifecycle writes or their verification reads fail. Sustained increases can indicate a storage outage. Exclude this series when counting successful changes. Use the audit API for retained decisions.
 
 ## Intent
 

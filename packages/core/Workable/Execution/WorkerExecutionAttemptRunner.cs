@@ -26,6 +26,11 @@ internal sealed class WorkerExecutionAttemptRunner(
         }
 
         var exception = execution.Exception ?? new InvalidOperationException("Worker execution failed without an exception.");
+        if (exception is WorkQueueDurabilityLeaseLostException lost && worker.OwnsLifecycleLease(lost))
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(lost);
+        }
+
         var classification = exceptionHandler.Classify(worker, exception);
         return WorkerExecutionAttempt.ExceptionFailed(
             WorkerExecutionExceptionHandler.CreateExceptionFailureMessage(exception, classification, retryAttempts),

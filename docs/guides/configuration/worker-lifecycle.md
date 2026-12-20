@@ -143,8 +143,24 @@ The SQL provider hides expired rows immediately on read. A running durable syste
 | Failed | Retain for operator action or configured automatic cancellation. |
 | Canceled or completed | Clean up the live queue and checkpoint. |
 
+### Handling uncertain writes
+
+After a storage error, Workable reads the current generation and write ID under the original lease. A match confirms the write committed even if its acknowledgment was lost. A competing write or lost lease interrupts local processing. The current owner resumes from durable state.
+
+| Transition | If the store still has the previous generation |
+|---|---|
+| Live or restored retry and recurrence | Retry the same save with the original deadline, iteration and retry budget. Storage retries do not invoke the executor. |
+| Checkpoint save, clear or suspension | Retry the same progress update during execution. A suspension and its optional checkpoint commit together. |
+| Automatic expiry | Retry the same terminal transition and projected decision. An expired request remains ineligible for approval. |
+| Explicit approval, rejection, resolution or withdrawal | Return the failure. Refresh the worker before resubmitting so the server checks permissions, revision and the applicable deadline again. |
+| Start, pause, push, other cancellation or reconfiguration | Finish saving the accepted local change before releasing the worker's lifecycle lock. |
+
+Recovery waits start at 100 ms and double up to 5 seconds. During a persistent outage the worker can retain its execution slot and control requests for that worker can wait. Shutdown cancels recovery waits. After an interruption, execution can replay from the last durable boundary. Keep downstream effects idempotent.
+
+### Storage and diagnostics
+
 SQL Server queue schema version 6 stores the latest progress and pending request together in `WorkRecovery`. Updates check lease ownership, expiry and the previous generation. A decision and the corresponding `WorkApprovalHistory` insert share one transaction. Final queue cleanup and purge leave history subject to its independent retention policy. Treat the audit table and history endpoint as sensitive.
 
 Held workers remain materialized by the owning Workable runtime, which renews the queue lease. They can recover after a stopped host's lease expires. A live host is necessary to process deadlines. A resumed worker competes for capacity under the configured concurrency limits. Reconfiguration preserves the revised worker settings and control revision on recovery. A claim checks the saved policy and version against the registered definition before executing. Drain old workers or deploy a compatible definition before changing them. A provider implementing only `IWorkPersistenceStore` retains legacy queue replay behavior and cannot enable the optional lifecycle features.
 
-Worker snapshots expose `Suspension` and `CheckpointAt`. The checkpoint contents stay private to the worker. Watch lifecycle events such as `worker.suspended`, `worker.restored`, `worker.approve`, `worker.reject` and `worker.resolve`. Check the action status to distinguish accepted and denied requests. The `Workable.Workers` meter publishes `workable.worker.lifecycle.changes` with an `operation` tag for successful persistence changes.
+Worker snapshots expose `Suspension` and `CheckpointAt`. The checkpoint contents stay private to the worker. Watch lifecycle events such as `worker.suspended`, `worker.restored`, `worker.approve`, `worker.reject` and `worker.resolve`. Check the action status to distinguish accepted and denied requests. The `Workable.Workers` meter publishes `workable.worker.lifecycle.changes` with an `operation` tag. Track `retrying_save` separately from successful changes.
