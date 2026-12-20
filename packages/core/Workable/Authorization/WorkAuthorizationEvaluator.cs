@@ -110,7 +110,7 @@ internal sealed class WorkAuthorizationEvaluator(
                 .ToHashSet();
 
     public bool HasOperationAccess(WorkOperationPermissions permission)
-        => this.hasSystemOperateAllWorkAccess
+        => this.hasSystemOperateAllWorkAccess && (permission & WorkOperateAuthorizationConfiguration.Decisions) == 0
             ? catalog.Definitions.Count > 0
             : catalog.RegisteredWork.Any(registeredWork => this.CanAttempt(registeredWork, permission));
 
@@ -155,7 +155,7 @@ internal sealed class WorkAuthorizationEvaluator(
         ArgumentNullException.ThrowIfNull(worker);
         ArgumentNullException.ThrowIfNull(requestContext);
 
-        if (this.hasSystemOperateAllWorkAccess)
+        if (this.hasSystemOperateAllWorkAccess && action is not (WorkAction.Approve or WorkAction.Reject or WorkAction.Resolve))
         {
             return WorkOperateAuthorizationDecision.Allow();
         }
@@ -274,6 +274,9 @@ internal sealed class WorkAuthorizationEvaluator(
             WorkAction.Pause => WorkOperateAction.Pause,
             WorkAction.Cancel => WorkOperateAction.Cancel,
             WorkAction.Push => WorkOperateAction.Push,
+            WorkAction.Resolve => WorkOperateAction.Resolve,
+            WorkAction.Reject => WorkOperateAction.Reject,
+            WorkAction.Approve => WorkOperateAction.Approve,
             WorkAction.Purge => WorkOperateAction.Purge,
             _ => throw new InvalidOperationException($"Unsupported worker action '{action}'."),
         };
@@ -285,6 +288,9 @@ internal sealed class WorkAuthorizationEvaluator(
             WorkAction.Pause => WorkOperationPermissions.Pause,
             WorkAction.Cancel => WorkOperationPermissions.Cancel,
             WorkAction.Push => WorkOperationPermissions.Push,
+            WorkAction.Resolve => WorkOperationPermissions.Resolve,
+            WorkAction.Reject => WorkOperationPermissions.Reject,
+            WorkAction.Approve => WorkOperationPermissions.Approve,
             WorkAction.Purge => WorkOperationPermissions.Purge,
             _ => throw new InvalidOperationException($"Unsupported worker action '{action}'."),
         };

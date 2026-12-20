@@ -116,4 +116,14 @@ public interface IWorkExecutionContext
     Task CompleteDurably(
         IWorkQueueDurabilityTransaction transaction,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Typed progress scoped to this worker.</summary>
+    IWorkCheckpoints Checkpoints => throw new NotSupportedException();
+
+    /// <summary>The most recent successful resolution, if any.</summary>
+    WorkResolution? Resolution => null;
+
+    /// <summary>End the current attempt and wait for an authorized response. Optional progress is committed atomically.</summary>
+    void Suspend(string details, object? checkpoint = null, bool requireApproval = false, DateTimeOffset? expiresAt = null)
+        => throw new NotSupportedException();
 }

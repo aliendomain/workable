@@ -5,7 +5,7 @@ using Workable;
 namespace Workable.Tests;
 
 [Trait("Category", "Queueing")]
-public sealed class DurableQueueTests
+public sealed partial class DurableQueueTests
 {
     [Fact]
     public void DurableQueueingDoesNotRequireIdempotency()
@@ -257,14 +257,14 @@ public sealed class DurableQueueTests
     }
 
     [Fact]
-    public async Task PausedDurableWorkerReplayMaterializesQueuedState()
+    public async Task PausedDurableWorkerRemainsPausedUntilExplicitStart()
     {
         var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var attempts = 0;
         var store = new InMemoryDurableQueueStore();
         var definition = WorkDefinition.Create(
             "durable-paused-replay",
-            "Replays a paused durable worker as queued after restart.",
+            "Preserves a pause after restart.",
             configuration: WorkConfiguration.Default with
             {
                 Start = WorkStartConfiguration.DoNotStart,
@@ -317,14 +317,15 @@ public sealed class DurableQueueTests
         await system.Stop();
         store.Requeue(workerId);
         await system.Start();
-        await system.WaitForWorkerState(workerId, WorkerState.Queued);
+        await system.WaitForWorkerState(workerId, WorkerState.Paused);
 
         var replayedWorker = RequiredWorker(await system.Query.Worker(workerId));
         var replayStart = await system.Workers.Execute(replayedWorker.Version, WorkAction.Start);
         var completed = await WaitForCompletion(handle, TimeSpan.FromSeconds(2));
         await store.WaitForDeletedFinalWorker(workerId, TimeSpan.FromSeconds(2));
 
-        Assert.Equal(WorkerState.Queued, replayedWorker.State);
+        Assert.Equal(WorkerState.Paused, replayedWorker.State);
+        Assert.Equal(pause.Worker!.Revision, replayedWorker.Revision);
         Assert.True(replayStart.IsAccepted);
         Assert.True(completed.IsCompletedSuccessfully);
         Assert.Equal(2, Volatile.Read(ref attempts));
@@ -1521,8 +1522,45 @@ public sealed class DurableQueueTests
             Idempotency: null,
             Transaction: null);
 
-    private sealed class InMemoryDurableQueueStore : IWorkPersistenceStore
+    internal sealed class InMemoryDurableQueueStore : IWorkPersistenceStore, IWorkLifecycleStore
     {
+        public bool CapacityAvailable { get; set; } = true;
+        public Task<bool> TryReserveExecution(WorkQueueDurabilityLease lease, CancellationToken cancellationToken)
+            => Task.FromResult(this.CapacityAvailable);
+
+        internal Dictionary<WorkerId, WorkRecovery> Recovery { get; } = [];
+        internal List<WorkApprovalRecord> Decisions { get; } = [];
+
+        public Task<WorkRecovery?> Load(WorkQueueDurabilityLease lease, CancellationToken token)
+            => Task.FromResult(this.Recovery.GetValueOrDefault(lease.WorkerId));
+
+        public Task Save(WorkQueueDurabilityLease lease, WorkRecovery next, WorkApprovalRecord? audit, CancellationToken token)
+        {
+            lock (this.sync)
+            {
+                Assert.Equal((this.Recovery.GetValueOrDefault(lease.WorkerId)?.Generation ?? 0) + 1, next.Generation);
+                this.Recovery[lease.WorkerId] = next;
+                if (audit is not null)
+                {
+                    this.Decisions.Add(audit);
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<WorkApprovalRecord>> ApprovalHistory(string? name, WorkerId id, CancellationToken token)
+            => Task.FromResult<IReadOnlyList<WorkApprovalRecord>>(this.Decisions.Where(item => item.WorkerId == id &&
+                (item.RetainUntil is null || item.RetainUntil > DateTimeOffset.UtcNow)).ToArray());
+
+        public Task<int> DeleteExpiredApprovals(string? name, CancellationToken token)
+        {
+            lock (this.sync)
+            {
+                return Task.FromResult(this.Decisions.RemoveAll(item => item.RetainUntil <= DateTimeOffset.UtcNow));
+            }
+        }
+
         private readonly Lock sync = new();
         private readonly Queue<WorkQueueDurabilityEnqueueRequest> pending = [];
         private readonly Dictionary<WorkerId, WorkQueueDurabilityIdempotency> idempotencyByWorker = [];
@@ -2026,4 +2064,5 @@ internal static class DurableQueueTestExtensions
             },
             $"Expected worker '{workerId.Value:D}' to reach state '{state}'.",
             timeout: timeoutAfter ?? TimeSpan.FromSeconds(5));
+
 }

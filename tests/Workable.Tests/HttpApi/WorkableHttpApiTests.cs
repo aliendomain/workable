@@ -5573,6 +5573,77 @@ public sealed class WorkableHttpApiTests
                 string.Equals(identity.AuthenticationType, "Workable", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("approve", true)]
+    [InlineData("reject", false)]
+    [InlineData("resolve", true)]
+    [InlineData("approve", true, true, false)]
+    [InlineData("approve", true, false)]
+    [InlineData("reject", true, false)]
+    [InlineData("resolve", true, false)]
+    public async Task LifecycleHttpApprovalsAndResolutionRespectReviewAndAuditPermissions(
+        string action, bool diagnostics, bool grantDecision = true, bool read = true)
+    {
+        var store = new DurableQueueTests.InMemoryDurableQueueStore();
+        var groups = new List<string> { read ? "transport.work-admin" : "transport.operate-all", "review" };
+        if (diagnostics)
+        {
+            groups.Add("transport.diagnostics");
+        }
+
+        using var host = await CreateMultiSystemHttpHost(
+            groups: groups,
+            configureSystems: builder => builder.ConfigureAuthorization(auth => auth.AllowBuiltInHttpApiToGroups("transport.operate-all")),
+            configureServices: services => services.AddSingleton<IWorkPersistenceStore>(store),
+            configureDefaultSystem: builder => builder.AddWork(
+                WorkDefinition.Create("review"),
+                (context, _, _) =>
+                {
+                    if (action == "resolve" && context.Resolution is null)
+                    {
+                        context.Suspend("Enter a value");
+                    }
+
+                    return Task.FromResult(WorkExecutionResult.Success());
+                },
+                configure: config =>
+                {
+                    config.QueueDurably().EnableSuspensions();
+                    if (action != "resolve")
+                    {
+                        config.RequireApproval();
+                    }
+                },
+                authorize: auth => auth.AllowReadToGroups("transport.read")
+                    .AllowOperationsToGroups(["review"], WorkOperationPermissions.Operate |
+                        (grantDecision ? Enum.Parse<WorkOperationPermissions>(action, true) : WorkOperationPermissions.None))));
+        using var client = host.GetTestClient();
+        var system = host.Services.GetRequiredService<IWorkSystemRegistry>().Default;
+        var requester = await system.CreateSession(WorkRequestContext.Create(
+            WorkInvocationChannel.InProcess, new WorkActor("requester"), isAuthenticated: true));
+        var handle = await requester.Queue.Enqueue("review", WorkInput.Empty);
+        var workerId = handle.WorkerId!.Value;
+        var pending = await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkCompletionStatus.Suspended, pending.Status);
+        var path = $"/workable/workers/{workerId.Value:D}";
+        var request = new { revision = store.Recovery[workerId].Revision, description = "verified" };
+        var bypass = await client.PostAsJsonAsync(path + "/actions/start", request);
+        Assert.False(bypass.IsSuccessStatusCode, "An administrator cannot bypass a suspension with Start.");
+        var result = await client.PostAsJsonAsync(path + "/actions/" + action, request);
+        if (!grantDecision)
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, result.StatusCode);
+            Assert.Empty(store.Decisions);
+            Assert.Equal(WorkerState.Suspended, (await requester.Query.Worker(workerId))!.State);
+            return;
+        }
+
+        Assert.True(result.IsSuccessStatusCode, await result.Content.ReadAsStringAsync());
+        var history = await client.GetFromJsonAsync<JsonArray>(path + "/approvals");
+        Assert.Equal(read && diagnostics && action != "resolve" ? 1 : 0, history!.Count);
+        Assert.Equal(action == "resolve" ? 0 : 1, store.Decisions.Count);
+    }
+
     private static async Task<IHost> CreateMultiSystemHttpHost(
         IEnumerable<string>? groups = null,
         Action<IServiceCollection>? configureServices = null,

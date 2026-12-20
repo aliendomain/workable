@@ -21,4 +21,7 @@ public sealed record WorkableSqlServerQueueDurabilityOptions
     public int ClaimBatchSize { get; init; } = DefaultClaimBatchSize;
 
     public int RecentClaimSampleCapacity { get; init; }
+
+    /// <summary>Retention and optional payload projection for newly decided approvals.</summary>
+    public WorkApprovalHistoryOptions ApprovalHistory { get; init; } = new();
 }

@@ -37,4 +37,13 @@ public sealed record WorkOperationAccessSummary(
             canOperateWorkflows,
             canOperateWorkflows);
     }
+
+    /// <summary>Whether this caller can attempt the Approve operation.</summary>
+    public bool CanApproveWorker { get; init; }
+
+    /// <summary>Whether this caller can attempt the Reject operation.</summary>
+    public bool CanRejectWorker { get; init; }
+
+    /// <summary>Whether this caller can attempt the Resolve operation.</summary>
+    public bool CanResolveWorker { get; init; }
 }

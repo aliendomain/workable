@@ -7,7 +7,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace Workable;
-internal sealed class WorkerRecord(
+internal sealed partial class WorkerRecord(
     WorkerId id,
     RegisteredWork work,
     WorkInput? input,
@@ -258,7 +258,8 @@ internal sealed class WorkerRecord(
             this.ApplyAcceptedTransitionLocked(transition, advancesRevision);
             this.IsStartDeferred = false;
             this.Output = null;
-            this.retryAttempt = null;
+            this.retryAttempt = this.HasRecoveredDelay && this.Recovery.Retry > 0 ? this.Recovery.Retry : null;
+            this.HasRecoveredDelay = false;
             this.failedWorkerAutoCancelOverride = FailedWorkerAutoCancelOverride.None;
             this.BeginIterationLocked();
             if (this.started.Task.IsCompleted)
@@ -447,7 +448,7 @@ internal sealed class WorkerRecord(
         }
     }
 
-    public WorkCompletionStatus CompleteRecurringIteration(WorkExecutionResult result, bool continueRecurrence)
+    public WorkCompletionStatus CompleteRecurringIteration(WorkExecutionResult result, bool continueRecurrence, DateTimeOffset? due = null)
     {
         lock (this.sync)
         {
@@ -465,7 +466,7 @@ internal sealed class WorkerRecord(
             this.Output = result.Output;
             this.Messages = result.Messages;
             this.recurrenceWaitSignal = CreateSignalSource();
-            this.nextRunAt = DateTimeOffset.UtcNow + this.Configuration.Recurrence.Interval;
+            this.nextRunAt = due ?? DateTimeOffset.UtcNow + this.Configuration.Recurrence.Interval;
             this.retryAttempt = null;
             this.RecordIterationLocked(result, result.HasErrors ? WorkCompletionStatus.Failed : WorkCompletionStatus.Completed);
             this.AdvanceStateSequence();
@@ -473,7 +474,7 @@ internal sealed class WorkerRecord(
         }
     }
 
-    public WorkCompletionStatus CompleteRetryIteration(WorkExecutionResult result, TimeSpan retryDelay, int retryAttempt)
+    public WorkCompletionStatus CompleteRetryIteration(WorkExecutionResult result, TimeSpan retryDelay, int retryAttempt, DateTimeOffset? due = null)
     {
         lock (this.sync)
         {
@@ -491,7 +492,7 @@ internal sealed class WorkerRecord(
             this.Output = result.Output;
             this.Messages = result.Messages;
             this.recurrenceWaitSignal = CreateSignalSource();
-            this.nextRunAt = DateTimeOffset.UtcNow + retryDelay;
+            this.nextRunAt = due ?? DateTimeOffset.UtcNow + retryDelay;
             this.retryAttempt = retryAttempt;
             this.RecordIterationLocked(result, WorkCompletionStatus.Failed);
             this.AdvanceStateSequence();
@@ -1149,6 +1150,8 @@ internal sealed class WorkerRecord(
             this.StateChangedAt,
             this.UpdatedAt)
         {
+            Suspension = this.State == WorkerState.Suspended ? this.Recovery.Suspension : null,
+            CheckpointAt = this.Recovery.CheckpointAt,
             Iterations = iterations,
             CurrentIteration = currentIteration,
             LastIteration = latestIteration,
@@ -1231,6 +1234,12 @@ internal sealed class WorkerRecord(
 
     private WorkCompletionStatus CompleteLocked(WorkExecutionResult result)
     {
+        if (this.State == WorkerState.Running && this.Recovery.Suspension is not null)
+        {
+            this.SetStateLocked(WorkerState.Suspended);
+            this.AdvanceRevision();
+        }
+
         var transition = WorkerStateMachine.Complete(this.State, result.HasErrors);
 
         if (transition.CompletionStatus == WorkCompletionStatus.Invalid)
@@ -1447,7 +1456,7 @@ internal sealed class WorkerRecord(
 
     private static bool CanInterrupt(WorkerState state, WorkInterruptionReason reason)
         => reason == WorkInterruptionReason.LeaseLost
-            ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused
+            ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Suspended
             : state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying;
 
     private static WorkMessage CreateInterruptionMessage(WorkInterruptionReason reason, bool forced)
@@ -1518,6 +1527,8 @@ internal sealed class WorkerRecord(
             return;
         }
 
+        this.deadlineChanged?.TrySetResult();
+        this.deadlineChanged = null;
         this.State = state;
         this.StateChangedAt = DateTimeOffset.UtcNow;
     }
@@ -1561,7 +1572,7 @@ internal sealed class WorkerRecord(
         bucket = state switch
         {
             WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Pausing or WorkerState.Interrupting or WorkerState.Canceling => WorkConcurrencyCapacityBucket.Executing,
-            WorkerState.Paused => WorkConcurrencyCapacityBucket.Paused,
+            WorkerState.Paused or WorkerState.Suspended => WorkConcurrencyCapacityBucket.Paused,
             WorkerState.Failed => WorkConcurrencyCapacityBucket.Failed,
             _ => null,
         };

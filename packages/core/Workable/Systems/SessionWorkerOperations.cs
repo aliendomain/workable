@@ -27,4 +27,7 @@ internal sealed class SessionWorkerOperations(
         WorkerReconfiguration changes,
         CancellationToken cancellationToken = default)
         => inner.Reconfigure(worker, changes, requestContext, cancellationToken);
+
+    public Task<IReadOnlyList<WorkApprovalRecord>> ApprovalHistory(WorkerId workerId, CancellationToken cancellationToken = default)
+        => inner.ApprovalHistory(workerId, cancellationToken);
 }

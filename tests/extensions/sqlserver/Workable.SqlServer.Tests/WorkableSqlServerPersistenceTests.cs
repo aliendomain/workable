@@ -2151,7 +2151,7 @@ WHERE Component = N'QueueDurability';
         await WorkableSqlServerSchema.ValidateInstalled(this.ConnectionString, SchemaName);
 
         await using var verification = await this.OpenConnection();
-        Assert.Equal(4, await Scalar<int>(verification, """
+        Assert.Equal(6, await Scalar<int>(verification, """
 SELECT Version
 FROM workable.SchemaVersion
 WHERE Component = N'QueueDurability';
@@ -2225,7 +2225,7 @@ WHERE Component IN (N'QueueDurability', N'WorkflowPersistence', N'ExecutionDiagn
 
         await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
 
-        Assert.Equal(4, await Scalar<int>(connection, """
+        Assert.Equal(6, await Scalar<int>(connection, """
 SELECT Version FROM workable.SchemaVersion WHERE Component = N'QueueDurability';
 """));
         Assert.Equal(5, await Scalar<int>(connection, """
@@ -3685,6 +3685,90 @@ FROM workable.WorkflowRuns;
             batchSize: 10,
             workSystemName: systemName));
         Assert.Equal(provenance, failed.WorkflowProvenance);
+    }
+
+    [Fact]
+    public async Task LifecycleHeldWorkerReleasesCapacityAndReacquiresItBeforeResume()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string system = "capacity";
+        var first = WorkerId.New();
+        var second = WorkerId.New();
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+            .BuildServiceProvider();
+        var store = provider.GetRequiredService<IWorkPersistenceStore>();
+        var lifecycle = Assert.IsAssignableFrom<IWorkLifecycleStore>(store);
+        WorkQueueDurabilityEnqueueRequest Request(WorkerId id) => CreateDurableEnqueueRequest(
+            WorkSystemId.New(), system, id, "limit", id.Value.ToString(), null) with
+        {
+            Configuration = DurablePersistenceConcurrencyConfiguration(scope: WorkConcurrencyScope.PerDefinition),
+        };
+        await store.Enqueue(Request(first));
+        var owner = Assert.Single(await ClaimReady(store, "first", 1, system)).Lease;
+        await store.Enqueue(Request(second));
+        Assert.Empty(await ClaimReady(store, "second", 1, system));
+        await lifecycle.Save(owner, new WorkRecovery(Generation: 1, State: WorkerState.Suspended), null, default);
+        var other = Assert.Single(await ClaimReady(store, "second", 1, system)).Lease;
+        Assert.False(await lifecycle.TryReserveExecution(owner, default));
+        await store.DeleteFinal([new WorkQueueDurabilityCleanupRequest(second, other)]);
+        Assert.True(await lifecycle.TryReserveExecution(owner, default));
+    }
+
+    [Fact]
+    public async Task LifecycleWritesRequireCurrentLeaseAndGenerationAndAuditSurvivesCleanup()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string systemName = "lifecycle";
+        var id = WorkerId.New();
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+            .BuildServiceProvider();
+        var store = provider.GetRequiredService<IWorkPersistenceStore>();
+        var lifecycle = Assert.IsAssignableFrom<IWorkLifecycleStore>(store);
+        await store.Enqueue(CreateDurableEnqueueRequest(WorkSystemId.New(), systemName, id,
+            "sample.dispatch", "synthetic-order", transaction: null));
+        var lease = Assert.Single(await ClaimReady(store, "first", 1, systemName)).Lease;
+        Assert.Null(await lifecycle.Load(lease, default));
+        Assert.True(await lifecycle.TryReserveExecution(lease, default));
+        var request = new WorkSuspension(Guid.NewGuid(), "Release order", true, DateTimeOffset.UtcNow, null);
+        var pending = new WorkRecovery(1, 3, State: WorkerState.Suspended, Suspension: request, Checkpoint: "42");
+        await lifecycle.Save(lease, pending, null, default);
+        Assert.Equal(pending, await lifecycle.Load(lease, default));
+        var audit = new WorkApprovalRecord(id, "sample.dispatch", null, new WorkActor("maker"),
+            null, new(RequireApproval: true), request, "Approve", new WorkActor("reviewer"),
+            "Checked", DateTimeOffset.UtcNow, "{}");
+        var next = pending with { State = WorkerState.Running, Generation = 2, Suspension = null };
+        await using (var connection = await this.OpenConnection())
+        {
+            await ExpireLease(connection, "synthetic-order");
+        }
+
+        var second = Assert.Single(await ClaimReady(store, "second", 1, systemName)).Lease;
+        await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => lifecycle.Load(lease, default));
+        await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => lifecycle.TryReserveExecution(lease, default));
+        await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => lifecycle.Save(lease, next, audit, default));
+        Assert.Empty(await lifecycle.ApprovalHistory(systemName, id, default));
+        var writes = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
+            Record.ExceptionAsync(() => lifecycle.Save(second, next, audit, default))));
+        Assert.Single(writes, failure => failure is null);
+        Assert.Single(writes, failure => failure is WorkQueueDurabilityLeaseLostException);
+        Assert.Equal(next, await lifecycle.Load(second, default));
+        await store.DeleteFinal([new WorkQueueDurabilityCleanupRequest(id, second)]);
+        Assert.Equal(audit, Assert.Single(await lifecycle.ApprovalHistory(systemName, id, default)));
+        Assert.Empty(await lifecycle.ApprovalHistory("other", id, default));
+        await using var verification = await this.OpenConnection();
+        Assert.Equal(0, await Scalar<int>(verification, "SELECT COUNT(*) FROM workable.WorkRecovery;"));
     }
 
     [Fact]
@@ -5512,6 +5596,64 @@ WHERE WorkSystemName = N'background'
         Assert.True(handle.QueueOutcome.IsAccepted);
         Assert.Equal(WorkCompletionStatus.Failed, completion.Status);
         Assert.True(cancel.IsAccepted);
+    }
+
+    [Fact]
+    public async Task LifecycleSqlRestartRequiresApprovalAndResumesWithSavedProgress()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string workName = "sql-reviewed";
+        const string subject = "order-review";
+        static void Configure(IWorkConfigurationBuilder config)
+            => config.QueueDurably().RequireApproval().EnableCheckpoints().EnableSuspensions()
+                .LimitConcurrency(1, blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                    limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart);
+        var first = this.CreateSystem(workName, (context, _, _) =>
+        {
+            context.Suspend("Verify row 23", 23);
+            return Task.FromResult(WorkExecutionResult.Success());
+        }, Configure);
+        await first.Start();
+        var requester = await first.CreateSession(WorkRequestContext.Create(WorkInvocationChannel.InProcess,
+            new WorkActor("maker"), description: "Process order", isAuthenticated: true));
+        var reviewer = WorkRequestContext.Create(WorkInvocationChannel.InProcess, new WorkActor("approver"), isAuthenticated: true);
+        var handle = await requester.Queue.Enqueue(workName, WorkInput.Empty.WithSubject(new WorkSubjectId("order", subject)));
+        var id = RequiredWorkerId(handle);
+        var pending = await WaitForCompletion(handle);
+        Assert.Equal(WorkCompletionStatus.Suspended, pending.Status);
+        var session = await first.CreateSession(reviewer);
+        Assert.True((await session.Workers.Execute(pending.Worker!.Version,
+            new WorkerActionRequest(WorkAction.Approve, "Reviewed order"))).IsAccepted);
+        await WaitForWorkerState(first, id, WorkerState.Suspended);
+        var suspended = await first.Query.Worker(id);
+        Assert.Equal("Verify row 23", suspended!.Suspension!.Details);
+        await first.Stop();
+        await using var connection = await this.OpenConnection();
+        await ExpireLease(connection, subject);
+
+        var second = this.CreateSystem(workName, async (context, _, token) =>
+        {
+            Assert.Equal(23, await context.Checkpoints.Load<int>(token));
+            Assert.Equal("Verified", context.Resolution?.Response);
+            return WorkExecutionResult.Success();
+        }, Configure);
+        await second.Start();
+        await WaitForWorkerState(second, id, WorkerState.Suspended);
+        var restored = await second.Query.Worker(id);
+        Assert.Equal(suspended.Suspension, restored!.Suspension);
+        var actor = await second.CreateSession(reviewer);
+        Assert.True((await actor.Workers.Execute(restored.Version, new WorkerActionRequest(WorkAction.Resolve, "Verified"))).IsAccepted);
+        await WaitForWorkerState(second, id, WorkerState.Completed);
+        await WaitForEntryCount(connection, subject, 0);
+        var row = Assert.Single(await actor.Workers.ApprovalHistory(id));
+        Assert.Equal("maker", row.Requester.Id);
+        Assert.Equal("Reviewed order", row.Reason);
+        Assert.Equal("Process order", row.Justification);
+        await second.Stop();
     }
 
     [Fact]
@@ -8461,5 +8603,102 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
         public string ContentRootPath { get; set; } = AppContext.BaseDirectory;
 
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task ApprovalHistoryProjectsOnlyTheStoredDecision(bool forever, bool fail)
+    {
+        var retention = forever ? WorkApprovalRetention.Forever : WorkApprovalRetention.For(TimeSpan.FromMinutes(15));
+        var history = new WorkApprovalHistoryOptions
+        {
+            Retention = retention,
+            Project = payload => fail
+                ? throw new InvalidOperationException("private-exception")
+                : new WorkApprovalDetails(null, "safe", "verified", null, "{}"),
+        };
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(new WorkableSqlServerQueueDurabilityOptions
+            {
+                ConnectionString = this.ConnectionString,
+                ApprovalHistory = history,
+            })
+            .AddWorkableSystem(builder => builder.AddWork(WorkDefinition.Create("dispatch"),
+                (context, input, _) =>
+                {
+                    Assert.Equal("private-subject", input!.SubjectId!.Value.Value);
+                    Assert.Equal("private-reason", context.Resolution!.Response);
+                    context.Suspend("pending", checkpoint: 12);
+                    return Task.FromResult(WorkExecutionResult.Success());
+                }, config => config.QueueDurably().RequireApproval().EnableCheckpoints().EnableSuspensions()))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var maker = await system.CreateSession(WorkRequestContext.Create(WorkInvocationChannel.InProcess,
+            new WorkActor("maker", "private-name"), description: "private-request", isAuthenticated: true));
+        var reviewer = await system.CreateSession(WorkRequestContext.Create(WorkInvocationChannel.InProcess,
+            new WorkActor("reviewer", Email: "private-email"), isAuthenticated: true));
+        var handle = await maker.Queue.Enqueue("dispatch", WorkInput.Empty.WithSubject(new WorkSubjectId("type", "private-subject")));
+        var pending = (await WaitForCompletion(handle)).Worker!;
+        Assert.True((await reviewer.Workers.Execute(pending.Version,
+            new WorkerActionRequest(WorkAction.Approve, "private-reason"))).IsAccepted);
+        await WaitForWorkerState(system, pending.Id, WorkerState.Suspended);
+        var current = (await system.Query.Worker(pending.Id))!;
+        Assert.Equal("pending", current.Suspension!.Details);
+        Assert.NotNull(current.CheckpointAt);
+        var audit = Assert.Single(await reviewer.Workers.ApprovalHistory(pending.Id));
+        Assert.Equal(audit.DecidedAt + retention.Duration, audit.RetainUntil);
+        Assert.Equal(fail, audit.ProjectionFailed);
+        Assert.Equal(fail ? null : "{}", audit.InputJson);
+        Assert.Equal(fail ? "[omitted]" : "verified", audit.Request.Details);
+        Assert.Equal(pending.Suspension!.Id, audit.Request.Id);
+        Assert.Equal("maker", audit.Requester.Id);
+        Assert.Equal("reviewer", audit.Reviewer.Id);
+        Assert.Equal("Approve", audit.Decision);
+        await using var connection = await this.OpenConnection();
+        Assert.DoesNotContain("private-", await Scalar<string>(connection, "SELECT DecisionJson FROM workable.WorkApprovalHistory;"));
+        var store = (IWorkLifecycleStore)provider.GetRequiredService<IWorkPersistenceStore>();
+        // Move only the synthetic retention deadline, independently of live progress and worker cleanup.
+        if (!forever)
+        {
+            await Execute(connection, "UPDATE workable.WorkApprovalHistory SET RetainUntil = DATEADD(minute,-1,SYSDATETIMEOFFSET());");
+            Assert.Empty(await reviewer.Workers.ApprovalHistory(pending.Id));
+        }
+
+        Assert.Equal(0, await store.DeleteExpiredApprovals("another", default));
+        Assert.Equal(forever ? 0 : 1, await store.DeleteExpiredApprovals(null, default));
+        Assert.Equal(forever ? 1 : 0, await Scalar<int>(connection, "SELECT COUNT(*) FROM workable.WorkApprovalHistory;"));
+        Assert.Equal(1, await Scalar<int>(connection, "SELECT COUNT(*) FROM workable.WorkRecovery;"));
+        Assert.Equal(current.Suspension, (await system.Query.Worker(pending.Id))!.Suspension);
+        await system.Stop();
+    }
+
+    [Fact]
+    public async Task ApprovalHistoryUpgradeKeepsLegacyDecisionsAndRuntimeReclaimsOnlyExpiredRows()
+    {
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        await using var connection = await this.OpenConnection();
+        await Execute(connection, """
+            DROP INDEX IX_WorkApprovalHistory_Retention ON workable.WorkApprovalHistory;
+            ALTER TABLE workable.WorkApprovalHistory DROP COLUMN RetainUntil;
+            UPDATE workable.SchemaVersion SET Version = 5 WHERE Component = 'QueueDurability';
+            INSERT workable.WorkApprovalHistory(RequestId, WorkSystemName, WorkerId, DecidedAt, DecisionJson)
+            VALUES (NEWID(), 'default', NEWID(), '2000-01-01', N'{}');
+            """);
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        Assert.Equal(1, await Scalar<int>(connection, "SELECT COUNT(*) FROM workable.WorkApprovalHistory WHERE RetainUntil IS NULL;"));
+        await Execute(connection, """
+            INSERT workable.WorkApprovalHistory(RequestId, WorkSystemName, WorkerId, DecidedAt, DecisionJson, RetainUntil)
+            SELECT TOP (501) NEWID(), 'default', NEWID(), '2000-01-01', N'{}', '2000-01-02'
+            FROM sys.all_objects a CROSS JOIN sys.all_objects b;
+            """);
+        var system = this.CreateSystem("test", (_, _, _) => throw new InvalidOperationException(), config => config.QueueDurably());
+        await system.Start();
+        await TestEventually.Until(async () => await Scalar<int>(connection, "SELECT COUNT(*) FROM workable.WorkApprovalHistory;") == 1,
+            "Expected background retention to remove both expired batches.");
+        Assert.Equal(1, await Scalar<int>(connection, "SELECT COUNT(*) FROM workable.WorkApprovalHistory WHERE RetainUntil IS NULL;"));
+        await system.Stop();
     }
 }

@@ -5,7 +5,7 @@ namespace Workable.SqlServer;
 
 public static class WorkableSqlServerSchema
 {
-    private const int SchemaVersion = 4;
+    private const int SchemaVersion = 6;
     private const int WorkflowSchemaVersion = 4;
     private const int ExecutionDiagnosticsSchemaVersion = 7;
     private const int SchedulingSchemaVersion = 2;
@@ -504,12 +504,50 @@ BEGIN
     EXEC(N'CREATE INDEX IX_WorkableWorkflowRuns_Recovery ON {dynamicWorkflowRunsTable} (PersistenceScope, Status, CreatedAt, RunId);');
 END
 """,
+            CreateWorkerLifecycleBatch(schema, escapedSchemaName),
+            .. CreateApprovalRetentionBatches(schema, escapedSchemaName),
             CreateVersionUpsertBatch(versionTable, "QueueDurability", SchemaVersion),
             CreateVersionUpsertBatch(versionTable, "WorkflowPersistence", WorkflowSchemaVersion),
             CreateVersionUpsertBatch(versionTable, "ExecutionDiagnostics", ExecutionDiagnosticsSchemaVersion),
             CreateVersionUpsertBatch(versionTable, SchedulingComponent, SchedulingSchemaVersion),
         ];
     }
+
+    private static string[] CreateApprovalRetentionBatches(string schema, string escapedSchemaName)
+        => [
+            $"""
+IF COL_LENGTH(N'{escapedSchemaName}.WorkApprovalHistory', N'RetainUntil') IS NULL
+    ALTER TABLE {schema}.[WorkApprovalHistory] ADD RetainUntil datetimeoffset NULL;
+""",
+            $"""
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'{escapedSchemaName}.WorkApprovalHistory')
+    AND name = N'IX_WorkApprovalHistory_Retention')
+    CREATE INDEX IX_WorkApprovalHistory_Retention ON {schema}.[WorkApprovalHistory](WorkSystemName, RetainUntil)
+        WHERE RetainUntil IS NOT NULL;
+""",
+        ];
+
+    private static string CreateWorkerLifecycleBatch(string schema, string escapedSchemaName) => $"""
+IF OBJECT_ID(N'{escapedSchemaName}.WorkRecovery', N'U') IS NULL
+BEGIN
+    CREATE TABLE {schema}.[WorkRecovery] (
+        WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
+        Generation bigint NOT NULL,
+        RecoveryJson nvarchar(max) NOT NULL
+    );
+END
+IF OBJECT_ID(N'{escapedSchemaName}.WorkApprovalHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE {schema}.[WorkApprovalHistory] (
+        RequestId uniqueidentifier NOT NULL PRIMARY KEY,
+        WorkSystemName nvarchar(256) NOT NULL,
+        WorkerId uniqueidentifier NOT NULL,
+        DecidedAt datetimeoffset NOT NULL,
+        DecisionJson nvarchar(max) NOT NULL
+    );
+    CREATE INDEX IX_WorkApprovalHistory_Worker ON {schema}.[WorkApprovalHistory](WorkSystemName, WorkerId, DecidedAt);
+END
+""";
 
     private static IReadOnlyList<string> CreateSchedulingVersion1Batches(
         string escapedSchemaName,
@@ -1081,6 +1119,8 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
         var schema = QuoteIdentifier(schemaName);
         var availableMigrations = new[]
         {
+            new SchemaMigration(QueueDurabilityComponent, 5, 6, CreateApprovalRetentionBatches(schema, escapedSchemaName)),
+            new SchemaMigration(QueueDurabilityComponent, 4, 5, [CreateWorkerLifecycleBatch(schema, escapedSchemaName)]),
             new SchemaMigration(
                 QueueDurabilityComponent,
                 FromVersion: 3,
@@ -1188,6 +1228,8 @@ WHERE schemas.name = @SchemaName
       N'SchemaVersion',
       N'WorkEntries',
       N'WorkQueueEntries',
+      N'WorkRecovery',
+      N'WorkApprovalHistory',
       N'WorkflowRuns',
       N'WorkIterationDiagnostics',
       N'WorkIterationDiagnosticLogs',
@@ -1333,6 +1375,15 @@ WHERE schemas.name = @SchemaName AND tables.name = N'SchemaVersion';
         foreach (var column in requiredColumns.Where(column => !existingColumns.Contains(column)))
         {
             missing.Add($"{schemaName}.WorkEntries.{column}");
+        }
+
+        foreach (var table in new[] { "WorkRecovery", "WorkApprovalHistory" })
+        {
+            var columns = await ReadExistingColumns(connection, schemaName, table, cancellationToken);
+            string[] required = table == "WorkRecovery"
+                ? ["WorkerId", "Generation", "RecoveryJson"]
+                : ["RequestId", "WorkerId", "WorkSystemName", "DecidedAt", "DecisionJson", "RetainUntil"];
+            missing.AddRange(required.Except(columns).Select(column => $"{schemaName}.{table}.{column}"));
         }
 
         var existingQueueColumns = await ReadExistingColumns(connection, schemaName, "WorkQueueEntries", cancellationToken);

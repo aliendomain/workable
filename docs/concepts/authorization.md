@@ -120,7 +120,9 @@ builder.AddWork<SyncInvoicesWork>(
 
 `AllowReadToKnownAuthenticatedUsers()` can be combined with `AllowReadToGroups(...)`; either audience may then satisfy the read requirement. It does not allow queueing, worker actions, or reconfiguration.
 
-`AllowOperateToGroups(...)` remains the convenience grant for the full work-operation surface: queueing, worker actions, schedule cancellation, worker reconfiguration, and definition reconfiguration.
+For [suspended workers](../guides/configuration/worker-lifecycle.md), grant `WorkOperationPermissions.Approve`, `Reject` and `Resolve` individually. With authorization enabled, neither `WorkerActions` (62) nor `Operate` (255) grants these decisions. `Approve` (256), `Reject` (512) and `Resolve` (1024) are independent flags. Grant each through `AllowOperationsToGroups` or `AllowOperationsToKnownAuthenticatedUsers` on the intended definitions. System-wide operate access and work administrator roles also require these grants. Work-level decision constraints still run. Decision history requires diagnostics and definition read access. Generic start and push permissions cannot release a suspension.
+
+`AllowOperateToGroups(...)` grants queueing, ordinary worker controls, schedule cancellation and both forms of reconfiguration.
 
 When a definition needs finer control, split those concerns explicitly:
 
@@ -341,7 +343,7 @@ Use `AllowReadToGroups(...)` and/or `AllowReadToKnownAuthenticatedUsers()` to co
 
 Use `AllowDiscoverToGroups(...)` and/or `AllowDiscoverToKnownAuthenticatedUsers()` when a caller needs only redacted definition and schema discovery.
 
-`AllowOperateToGroups(...)` and `AllowOperateToKnownAuthenticatedUsers()` are the easy full-surface grants. The finer-grained helpers participate in that same overall operate surface:
+`AllowOperateToGroups(...)` and `AllowOperateToKnownAuthenticatedUsers()` grant ordinary operations. The finer-grained helpers participate in that same overall operate surface:
 
 - `AllowQueueToGroups(...)` and `AllowQueueToKnownAuthenticatedUsers()`
 - `AllowWorkerActionsToGroups(...)` and `AllowWorkerActionsToKnownAuthenticatedUsers()`
@@ -415,12 +417,12 @@ In that shape:
 - `survey.north.owner` can use the same work definition, but only when the input targets `north`
 - the system does not need separate definitions such as `admin-survey-north`, `admin-survey-south`, and so on
 
-System-wide broad operate grants remain unconditional:
+These system grants bypass ordinary operation constraints while leaving decision grants and their constraints in force.
 
 - `AllowOperateAllWorkToGroups(...)`
 - `WorkAdministrators(...)`
 
-If a constrained work-level operate group is also covered by either broad system-level grant, Workable logs a warning because that work-level constraint can never restrict callers in that group.
+Workable warns when one of those grants overrides work-level constraints on ordinary operations. A decision-only grant does not trigger that warning.
 
 With authorization enabled:
 

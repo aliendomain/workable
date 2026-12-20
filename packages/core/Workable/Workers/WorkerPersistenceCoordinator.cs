@@ -39,6 +39,7 @@ internal interface IWorkerPersistenceCoordinator
 
 internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinator
 {
+    private readonly IWorkLifecycleStore? lifecycle;
     private readonly Lock sync = new();
     private readonly WorkSystemCatalog catalog;
     private readonly ConcurrentDictionary<WorkerId, WorkerRecord> workers;
@@ -71,6 +72,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
     {
         ArgumentNullException.ThrowIfNull(durabilityOptions);
 
+        this.lifecycle = persistenceStore as IWorkLifecycleStore;
         this.catalog = catalog;
         this.workers = workers;
         this.idempotencyDiagnostics = idempotencyDiagnostics;
@@ -235,6 +237,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             updatedAt: entry.CreatedAt,
             workflowProvenance: entry.WorkflowProvenance);
 
+        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, entry.Recovery);
         bool shouldScheduleStart;
         bool shouldDrainQueuedWorkers;
         lock (this.sync)
@@ -246,9 +249,10 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
 
             this.acceptWorkerIntoMemory(record);
 
-            shouldScheduleStart = entry.Configuration.Start.Policy != WorkStartPolicy.DoNotStart;
-            shouldDrainQueuedWorkers = entry.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart;
-            if (entry.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart)
+            shouldScheduleStart = record.State == WorkerState.Queued &&
+                (record.Configuration.Start.Policy != WorkStartPolicy.DoNotStart || record.Recovery.State == WorkerState.Running);
+            shouldDrainQueuedWorkers = record.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart;
+            if (record.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart)
             {
                 var reservation = this.concurrency.QueueExistingWorkerForStart(record);
                 shouldScheduleStart = reservation == WorkConcurrencyReservationStatus.Reserved;
@@ -335,6 +339,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             entry.FailedAt,
             entry.WorkflowProvenance);
 
+        await record.Recover(this.lifecycle, entry.Lease, cancellationToken);
         lock (this.sync)
         {
             if (this.workers.ContainsKey(entry.Lease.WorkerId))

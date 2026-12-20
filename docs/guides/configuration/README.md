@@ -2,6 +2,8 @@
 
 Work configuration declares runtime behavior for a work definition. The catalog stores definition defaults, then copies those defaults into each worker as effective worker configuration when work is queued.
 
+[Durable worker lifecycle](worker-lifecycle.md) covers checkpoints, suspension, approvals and the SQL recovery contract.
+
 ## Configuration Sources
 
 Configuration can be supplied in six places. Later sources override earlier sources.

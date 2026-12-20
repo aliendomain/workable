@@ -1,5 +1,7 @@
 # Work Observability
 
+The [durable worker lifecycle](../guides/configuration/worker-lifecycle.md) adds restored and suspended worker events, per-decision action events and the `workable.worker.lifecycle.changes` counter. Use the audit API for retained decisions.
+
 ## Intent
 
 Workable events provide a live, low-cost view of worker activity. They are intended for notification, filtering, timelines, operational tools, diagnostics, and consumers that need low-level `WorkEvent` envelopes. They are not intended to replace detail queries or to be the default state-refresh path for UIs.

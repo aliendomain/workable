@@ -1,0 +1,150 @@
+# Durable worker recovery, checkpoints and approvals
+
+Use a durable worker when an accepted request must survive a stopped host. A **checkpoint** records application progress. A **pause** asks an operator to start the worker again. A **suspension** requires a particular decision or response. An approval is a suspension that only an authorized reviewer can approve or reject.
+
+## Configure a definition
+
+Register the [SQL Server provider](../../../packages/extensions/sqlserver/README.md) and configure the worker. The example separates submitting orders from reviewing them. Enable authorization on the system and map groups through your host.
+
+```csharp
+builder.RequireAuthorization();
+builder.AddWork(
+    WorkDefinition.Create("order.release", "Release a reviewed order."),
+    ReleaseOrder,
+    configure: config => config.QueueDurably()
+        .RequireApproval(TimeSpan.FromHours(24))
+        .LifecycleVersion(1),
+    authorize: auth => auth
+        .AllowQueueToGroups("orders.submitters")
+        .AllowReadToGroups("orders.reviewers")
+        .AllowOperationsToGroups(["orders.reviewers"],
+            WorkOperationPermissions.Approve | WorkOperationPermissions.Reject));
+```
+
+The order executor runs only after approval. The `ReleaseOrder` delegate and group provider belong to the host. Supply a stable authenticated requester ID and describe the proposed operation in the request context. Use a different authenticated reviewer. A worker submitted with `DoNotStart()` also needs an explicit start after approval.
+
+| Definition setting | Default | Effect |
+| --- | --- | --- |
+| `EnableCheckpoints()` | Off | Save progress for one non-recurring worker. |
+| `EnableSuspensions()` | Off | Permit an executor to stop and request a decision or response. |
+| `RequireApproval(lifetime, allowSelfApproval)` | Off | Ask before the first execution. An omitted lifetime has no deadline. A configured lifetime must be positive and at most 3,650 days. Self-approval defaults to false. |
+| `LifecycleVersion(version)` | 1 | Positive compatibility version. Increase it when an old checkpoint or decision would be unsafe under new code. |
+
+These settings live in `WorkConfiguration.Lifecycle`. Runtime worker overrides cannot change the definition's lifecycle policy. The settings require durable queueing and an `IWorkLifecycleStore` provider. The attribute form is `[WorkQueueDurability(Checkpoints = true, Suspensions = true, RequireApproval = true, LifecycleVersion = 1)]`. Use fluent configuration for expiration and self-approval. `WorkDefinitionMetadata.RequiresApproval` describes caller guidance. Use `RequireApproval()` for enforcement.
+
+A recurring worker cannot enable checkpoints. Workable persists the iteration number, consecutive failure count and next due time at the iteration boundary. Each occurrence of a recurring [runtime schedule](../scheduling.md) creates an independent worker that can use checkpoints.
+
+## Resume a non-recurring import
+
+Register this executor with `config.QueueDurably().EnableCheckpoints().EnableSuspensions()`. Use a durable input identifying a fixed revision of the source rows. The application supplies the row reader and idempotent writer.
+
+```csharp
+public sealed record Progress(int NextRow);
+
+async Task<WorkExecutionResult> Import(
+    IWorkExecutionContext context, WorkInput? input, CancellationToken token)
+{
+    var saved = await context.Checkpoints.Load<Progress>(token);
+    var rows = await ReadRows(input, token);
+    for (var i = saved?.NextRow ?? 0; i < rows.Count; i++)
+    {
+        if (i == 10 && context.Resolution is null)
+        {
+            context.Suspend("Review the first ten rows before continuing.",
+                checkpoint: new Progress(i), requireApproval: true,
+                expiresAt: DateTimeOffset.UtcNow.AddHours(8));
+        }
+
+        await WriteOnce(context.WorkerId, i, rows[i], token);
+        await context.Checkpoints.Save(new Progress(i + 1), token);
+    }
+
+    return WorkExecutionResult.Success();
+}
+```
+
+`Load<T>` returns the default value of T if no checkpoint exists. Use a reference or nullable type to distinguish a missing value from zero. `Save` replaces the latest JSON value, up to 524,288 characters. `Clear` explicitly removes it. Only use these operations during the active execution. Never store passwords, tokens, service instances or live sessions.
+
+`Suspend` ends this attempt by signaling the runtime. Let the signal propagate through application exception handling. The request and optional checkpoint commit together. Omitting the checkpoint preserves any earlier value. For a clarification, use `context.Suspend("Which region should be used?")` and read `context.Resolution.Response` after an authorized `Resolve`. Details and responses must be nonblank and at most 4,096 characters. The earlier of an explicit approval deadline and the configured lifetime applies.
+
+A resumed executor starts at its entry point. An approval authorizes only the submitted request. Recheck current resource permissions before a side effect. `Resolution` carries the latest accepted request ID, response, actor and time. It remains available on retries until the next suspension. For multiple decisions include a stage in the checkpoint and check that stage before processing a response. Durable execution is at least once. A crash between an external write and a checkpoint can repeat the write. Approval records describe decisions and cannot guarantee exactly-once execution of a downstream operation. Use a stable operation key or a receipt checked by the destination. [Durable completion](queue-durability.md) can couple final cleanup with a supported business transaction.
+
+## Review and resolve
+
+```csharp
+var pending = await reviewer.Query.Worker(workerId, token);
+if (pending?.Suspension is { IsApproval: true })
+{
+    var decision = await reviewer.Workers.Execute(pending.Version,
+        new WorkerActionRequest(WorkAction.Approve, "Verified the order and destination."), token);
+    if (!decision.IsAccepted)
+    {
+        // Refresh and inspect the current request before making another decision.
+    }
+}
+
+var decisions = await reviewer.Workers.ApprovalHistory(workerId, token);
+```
+
+| Pending request | Allowed decision | Result |
+| --- | --- | --- |
+| Approval | Approve | Queue the worker for execution under its start and capacity rules. |
+| Approval | Reject | Cancel and retain the rejection. |
+| External input | Resolve | Queue with the supplied response. |
+| Either | Cancel | Stop the worker. A pending approval is recorded as withdrawn. |
+| Either | Deadline reached | Expire and cancel. An expired approval cannot be accepted. |
+
+Use the current worker revision and grant `Approve`, `Reject` and `Resolve` individually. On systems using `RequireAuthorization()`, generic worker controls, system-wide operators and work administrators all need an explicit matching decision grant on the target definition. Any constraints on that grant still apply. A caller who can cancel may withdraw a pending request, which records a different outcome from reviewer rejection. A generic start or push cannot release a suspension. Read access controls snapshots. The authorized history API requires both diagnostics and definition read access. Unauthorized history reads return an empty list. On systems without authorization the host is responsible for controlling access. Always derive identity from a trusted session.
+
+A handle can return `WorkCompletionStatus.Suspended`. Use the worker ID to retrieve the current request later. A successful decision and successful work execution are separate outcomes. In the admin UI, filter Workers by Suspended, open the worker, review the request and submit a reason or response. Select **View approval history** for prior decisions. The [HTTP](../../adapters/http-api.md) and [MCP](../../adapters/mcp.md) adapters use the same worker operations.
+
+## Retain and redact approval history
+
+A terminal approval decision starts a **24-hour** retention period by default. The clock starts at `DecidedAt` for approval, rejection, expiry or withdrawal. The interval is independent of the pending request's deadline, the worker's lifetime and final-worker retention. Resolving a request for external input does not create an approval record.
+
+Choose the policy on the host. This example keeps seven days of decisions and omits the input, subject and all free text except a fixed summary.
+
+```csharp
+services.AddWorkableSqlServerDurableQueue(new WorkableSqlServerQueueDurabilityOptions
+{
+    ConnectionString = connectionString,
+    ApprovalHistory = new WorkApprovalHistoryOptions
+    {
+        Retention = WorkApprovalRetention.For(TimeSpan.FromDays(7)),
+        Project = payload => payload with
+        {
+            Subject = null,
+            InputJson = null,
+            Details = "Order release",
+            Justification = null,
+            Reason = null,
+        },
+    },
+});
+```
+
+- Use `WorkApprovalRetention.For(duration)` for a positive duration up to 365,000 days or `WorkApprovalRetention.Forever` for indefinite retention. The deciding host stamps `RetainUntil` on each record. Configure all hosts consistently. Changes apply only to future decisions.
+- Without a projection the record includes the original work data, actor profiles and decision text. A synchronous `Project` receives a detached `WorkApprovalDetails`. The input string contains the serialized work input including business keys. Filter it independently of `Subject`. Request details may repeat the request justification. Treat all five fields as potentially sensitive.
+- Set `Project = _ => null` to keep just the audit facts. Omitted details display as `[omitted]`. A configured projection retains trusted actor IDs and strips names and email addresses. Worker, definition and request identifiers, policy, timestamps and decision remain authoritative.
+- If the callback throws, the decision commits with the same minimal record and `ProjectionFailed = true`. Workable discards the exception text and never retries with raw data. A failed database write still rolls back both the history insert and the worker change. Use a fast, deterministic callback with no external effects.
+- The projection affects only approval history. Protect runnable input, checkpoints, resolution responses, worker snapshots, event logs and database backups separately. Expiry cannot remove copies already exported to other systems.
+
+The SQL provider hides expired rows immediately on read. A running durable system sweeps its own expired rows at startup and every minute in batches of 500. Physical deletion can lag while the host is offline or the store is unavailable. Pending requests and active recovery records remain untouched. Pre-existing decisions upgraded from schema 5 have a null deadline and remain indefinitely. Review their contents and retention separately.
+
+## Restart behavior and storage
+
+| Last durable boundary | Recovery |
+| --- | --- |
+| Newly accepted | Use the configured start policy. |
+| Executing or interrupted | Re-enter through the queue. An explicit manual start survives interruption. |
+| Paused or acknowledged pause in progress | Remain paused pending an explicit start. |
+| Waiting or retrying | Preserve the deadline, retry budget and iteration progress. Overdue work becomes eligible immediately. |
+| Suspended | Restore the pending request with its ID, revision and deadline. |
+| Failed | Retain for operator action or configured automatic cancellation. |
+| Canceled or completed | Clean up the live queue and checkpoint. |
+
+SQL Server queue schema version 6 stores the latest progress and pending request together in `WorkRecovery`. Updates check lease ownership, expiry and the previous generation. A decision and the corresponding `WorkApprovalHistory` insert share one transaction. Final queue cleanup and purge leave history subject to its independent retention policy. Treat the audit table and history endpoint as sensitive.
+
+Held workers remain materialized by the owning Workable runtime, which renews the queue lease. They can recover after a stopped host's lease expires. A live host is necessary to process deadlines. A resumed worker competes for capacity under the configured concurrency limits. Reconfiguration preserves the revised worker settings and control revision on recovery. A claim checks the saved policy and version against the registered definition before executing. Drain old workers or deploy a compatible definition before changing them. A provider implementing only `IWorkPersistenceStore` retains legacy queue replay behavior and cannot enable the optional lifecycle features.
+
+Worker snapshots expose `Suspension` and `CheckpointAt`. The checkpoint contents stay private to the worker. Watch lifecycle events such as `worker.suspended`, `worker.restored`, `worker.approve`, `worker.reject` and `worker.resolve`. Check the action status to distinguish accepted and denied requests. The `Workable.Workers` meter publishes `workable.worker.lifecycle.changes` with an `operation` tag for successful persistence changes.

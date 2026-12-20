@@ -146,6 +146,7 @@ Iteration status is a separate replayable surface for application-defined progre
   - `Running -> Failed`
   - `Running -> Waiting -> Running` for continued recurrence
   - `Running -> Retrying -> Running` for transient retry
+  - A required approval starts in `Suspended`. A running executor can also enter `Suspended` and return to `Queued` after an authorized decision.
   - `Running -> Pausing -> Paused -> Running` for pause and resume
   - `Running -> Canceling -> Canceled`
   - `Running -> Interrupting -> Interrupted`
@@ -154,7 +155,7 @@ Iteration status is a separate replayable surface for application-defined progre
   - `Waiting -> Queued` and `Retrying -> Queued` through `Push`
   - `Failed -> Running` through `Start`
   - Non-final workers can move to `Canceled` when cancellation is applied
-  - `Queued`, `Waiting`, and `Retrying` can move directly to `Interrupted`; `Paused` can also be interrupted when a durable lease is lost
+  - `Queued`, `Waiting`, and `Retrying` can move directly to `Interrupted`; `Paused` and `Suspended` can also be interrupted when a durable lease is lost
 - `Interrupting` is a transitional state used when a running worker is being interrupted cooperatively. Workers that are not currently running do not pass through `Interrupting`.
 - Final workers are `Completed` or `Canceled`.
 - Failed and interrupted workers are not final. Failed workers can be started again or canceled; interrupted durable workers can be replayed after lease expiry or explicitly canceled when materialized.
@@ -167,6 +168,7 @@ Iteration status is a separate replayable surface for application-defined progre
 - `Cancel` applies to non-final workers.
 - `Push` applies to `Waiting` and `Retrying` workers.
 - `Purge` applies to final workers.
+- `Approve` and `Reject` apply to pending approvals. `Resolve` supplies the answer to a pending input request. Read the [durable worker guide](../guides/configuration/worker-lifecycle.md) for permissions, recovery and audit history.
 - Worker snapshots expose a `WorkerVersion` that combines worker id and control revision.
 - Worker snapshots expose `StateSequence` for lifecycle progress.
 - Worker actions and reconfiguration require the observed `WorkerVersion`.

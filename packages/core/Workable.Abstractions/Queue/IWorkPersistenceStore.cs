@@ -385,6 +385,10 @@ public sealed record WorkQueueDurabilityEntry(
     WorkRequestContext RequestContext,
     DateTimeOffset CreatedAt)
 {
+    /// <summary>Recovery state read with the claim. Generation zero indicates an empty record. Null requests a separate load.</summary>
+    public WorkRecovery? Recovery { get; init; }
+
+
     /// <summary>
     /// Gets the origin metadata extracted from <see cref="RequestContext"/>.
     /// </summary>

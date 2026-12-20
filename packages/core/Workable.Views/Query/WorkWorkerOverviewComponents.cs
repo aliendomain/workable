@@ -100,6 +100,12 @@ public sealed record WorkWorkerOverviewWorker(
     /// </summary>
     public bool CanToggleFullProfileCapture { get; init; }
 
+    /// <summary>Outstanding request for this worker.</summary>
+    public WorkSuspension? Suspension { get; init; }
+
+    /// <summary>When the latest progress was stored.</summary>
+    public DateTimeOffset? CheckpointAt { get; init; }
+
     /// <summary>
     /// Gets the trusted workflow run associated with the worker, when the worker belongs to a workflow.
     /// </summary>

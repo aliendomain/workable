@@ -36,4 +36,7 @@ public enum WorkCompletionStatus
     /// The requested worker could not be found.
     /// </summary>
     NotFound,
+
+    /// <summary>Awaiting an external decision. This releases execution capacity.</summary>
+    Suspended,
 }

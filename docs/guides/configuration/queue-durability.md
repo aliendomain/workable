@@ -239,7 +239,7 @@ Calling `WorkAction.Cancel` is an explicit final decision. A canceled worker rea
 
 Stopping a Workable system interrupts active work instead. Queued, running, waiting, and retrying workers move through `Interrupting` or `Interrupted`, record `WorkCompletionStatus.Interrupted`, and publish `worker.interrupted`. `Interrupted` is not final, so durable rows are not deleted. If the process stops before the work later completes or is explicitly canceled, another runtime can replay the row after its lease expires.
 
-Pausing a durable worker, including pausing while queued, changes only the in-memory worker state. The durable row remains replayable, so a later replay materializes the worker in the queued state instead of restoring the paused state.
+SQL Server and other lifecycle-aware providers restore paused workers as paused. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
 
 Executor code receives the normal `CancellationToken` for cooperative shutdown, and can distinguish interruption from API cancellation through `IWorkExecutionContext.IsInterrupted` and `IWorkExecutionContext.InterruptionReason`:
 
@@ -271,7 +271,7 @@ Failed durable work is also retained. A failed row remains available for inspect
 
 SQL Server stores durable payloads and idempotency reservations in `workable.WorkEntries`, while queue-control state lives in the thinner `workable.WorkQueueEntries` table. Together they can represent queueing only, idempotency only, or both:
 
-- `WorkQueueEntries.Disposition = 'Ready'` means the durable queue reader can claim the worker for execution.
+- `WorkQueueEntries.Disposition = 'Ready'` means a reader can claim the worker and check its recovery record before deciding whether it can execute.
 - `WorkQueueEntries.Disposition = 'Failed'` means the worker is retained for control-plane recovery. A runtime claims and restores it in the `Failed` state without starting it automatically.
 - `WorkEntries.HasIdempotencyReservation = 1` means the row participates in duplicate-subject rejection.
 

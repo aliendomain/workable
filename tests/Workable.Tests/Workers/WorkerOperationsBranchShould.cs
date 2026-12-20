@@ -41,7 +41,7 @@ public sealed class WorkerOperationsBranchShould
         foreach (var reason in Enum.GetValues<WorkInterruptionReason>())
         {
             var expected = reason == WorkInterruptionReason.LeaseLost
-                ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused
+                ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Suspended
                 : state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying;
             Assert.Equal(expected, InvokeWorkerRecordStatic<bool>("CanInterrupt", state, reason));
         }

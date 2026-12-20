@@ -33,6 +33,18 @@ public sealed class WorkQueueDurabilityAttribute : Attribute
         };
     }
 
+    /// <summary>Enable worker checkpoints for non-recurring work.</summary>
+    public bool Checkpoints { get; set; }
+
+    /// <summary>Allow an executor to request a durable suspension.</summary>
+    public bool Suspensions { get; set; }
+
+    /// <summary>Require an approval before the initial execution.</summary>
+    public bool RequireApproval { get; set; }
+
+    /// <summary>Compatibility version for durable progress and requests.</summary>
+    public int LifecycleVersion { get; set; } = 1;
+
     /// <summary>
     /// Gets the durable queue configuration produced by the attribute.
     /// </summary>

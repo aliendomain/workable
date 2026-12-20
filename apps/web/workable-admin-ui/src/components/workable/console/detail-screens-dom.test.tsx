@@ -807,6 +807,90 @@ test("queue dialog tolerates boolean property schemas from the API", async () =>
   }
 });
 
+test("worker console posts a reason against the displayed revision and refreshes after approval", async () => {
+  let approved = false;
+  const fetchMock = installQueueFetch((call) => {
+    if (call.input.endsWith("/workers/worker-1/actions/start")) {
+      return Response.json({ status: "Accepted" });
+    }
+    if (call.input.endsWith("/workers/worker-1/actions/reject")) {
+      return Response.json({ messages: [{ text: "Reject permission required." }] }, { status: 403 });
+    }
+    if (call.input.endsWith("/workers/worker-1/actions/approve")) {
+      approved = true;
+      return Response.json({ status: "Accepted" });
+    }
+    if (call.input.includes("/workers/worker-1/overview")) {
+      const { worker } = workerOverview();
+      return Response.json(workerOverview({
+        worker: approved ? { ...worker, revision: 8, stateSequence: 3 } : {
+          ...worker,
+          revision: 7,
+          stateSequence: 2,
+          state: "Suspended",
+          suspension: {
+            id: "review-1",
+            isApproval: true,
+            details: "Check the order.",
+            requestedAt: worker.createdAt,
+          },
+        },
+      }));
+    }
+    return Response.json({ error: "Unexpected request" }, { status: 500 });
+  });
+  const result = await renderDom(
+    <ConsoleHeaderCapabilitiesProvider>
+      <WorkerConsoleView
+        canViewDiagnostics
+        clearSystemNotification={() => undefined}
+        connection={connection}
+        onActiveRealtimeConnectionCountChange={() => undefined}
+        onNavigateBack={() => undefined}
+        onOpenDefinitionCatalog={() => undefined}
+        onOpenIteration={() => undefined}
+        onOpenWorker={() => undefined}
+        onOpenWorkflowRun={() => undefined}
+        onRealtimePayloadOpenChange={() => undefined}
+        refreshToken={0}
+        realtimePayloadCaptureEnabled={false}
+        realtimePayloadMaxMessages={20}
+        realtimePayloadOpen={false}
+        reportSystemNotification={() => undefined}
+        workerId="worker-1"
+      />
+    </ConsoleHeaderCapabilitiesProvider>
+  );
+
+  try {
+    await result.waitFor(() => result.getByText("Check the order."));
+    await result.input(result.getByLabelText("Decision reason or response") as HTMLTextAreaElement, " Order checked ");
+    await result.click(result.getByRole("button", { name: "Reject" }));
+    await result.waitFor(() => result.getByText("Reject permission required."));
+    assert.ok(result.getByText("Check the order."));
+    assert.equal(approved, false);
+    await result.click(result.getByRole("button", { name: "Approve" }));
+    await result.waitFor(() => assert.equal(result.container.textContent?.includes("Check the order."), false));
+    const decisions = fetchMock.calls.filter(call => call.input.endsWith("/workers/worker-1/actions/approve"));
+    assert.equal(decisions.length, 1);
+    assert.equal(decisions[0].init?.method, "POST");
+    assert.deepEqual(JSON.parse(String(decisions[0].init?.body)), { revision: 7, description: "Order checked" });
+
+    // A subsequent manual start uses the refreshed revision and must not repeat the reviewer's reason.
+    const start = result.getByRole("button", { name: "Start" });
+    await result.waitFor(() => assert.equal(start.hasAttribute("disabled"), false));
+    await result.click(start);
+    await result.waitFor(() => {
+      const call = fetchMock.calls.find(call => call.input.endsWith("/workers/worker-1/actions/start"));
+      assert.ok(call);
+      assert.deepEqual(JSON.parse(String(call.init?.body)), { revision: 8 });
+    });
+  } finally {
+    fetchMock.restore();
+    await result.restore();
+  }
+});
+
 test("worker console exposes a view workflow action when the overview carries a trusted workflow run id", async () => {
   const openedWorkflowRuns: string[] = [];
   const fetchMock = installQueueFetch((call) => {

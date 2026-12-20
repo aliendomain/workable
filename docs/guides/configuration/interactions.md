@@ -6,6 +6,8 @@ For configuration source order, precedence, and override rules that apply before
 
 This page does not describe one standalone configuration object. It describes the behavior that appears when multiple configuration facets are combined.
 
+[Checkpoint and approval settings](worker-lifecycle.md) require durable queueing. Worker recurrence and application checkpoints are mutually exclusive. A suspension can save a checkpoint atomically.
+
 ## Settings
 
 | Interaction | Settings involved | Description |

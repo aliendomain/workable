@@ -60,6 +60,12 @@ public enum WorkOperateAction
     /// Purges a final worker.
     /// </summary>
     Purge,
+    /// <summary>Resolve a pending suspension.</summary>
+    Resolve,
+    /// <summary>Reject a pending approval.</summary>
+    Reject,
+    /// <summary>Approve a pending approval.</summary>
+    Approve,
 }
 
 /// <summary>

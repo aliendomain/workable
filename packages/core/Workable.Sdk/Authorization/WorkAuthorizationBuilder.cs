@@ -263,7 +263,7 @@ internal sealed class WorkAuthorizationBuilder : IWorkAuthorizationBuilder
                 "At least one work operation permission must be supplied.");
         }
 
-        if ((permissions & ~WorkOperationPermissions.Operate) != 0)
+        if ((permissions & ~WorkOperateAuthorizationConfiguration.Supported) != 0)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(permissions),

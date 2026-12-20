@@ -14,6 +14,8 @@ Because a recurring worker remains one active worker across iterations, queue an
 
 That includes failure paths. A failed iteration does not necessarily complete the worker or release the handle wait. If recurrence continues after failure, or if transient retry schedules another attempt first, the handle remains pending until the worker actually reaches a terminal completion state.
 
+Worker recurrence and [checkpoints](worker-lifecycle.md) are mutually exclusive. SQL Server preserves the recurring iteration number, failure count and due time. A runtime schedule can create independent checkpoint-enabled workers.
+
 ## Settings
 
 | Setting | Default | Description |

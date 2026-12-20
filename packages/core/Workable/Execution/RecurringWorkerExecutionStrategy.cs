@@ -12,7 +12,7 @@ internal sealed class RecurringWorkerExecutionStrategy(
 {
     protected override async Task<WorkCompletion> ExecuteCore(WorkerRecord worker, CancellationToken cancellationToken)
     {
-        var consecutiveFailures = 0;
+        var consecutiveFailures = worker.Recovery.Failures;
 
         while (true)
         {
@@ -31,9 +31,20 @@ internal sealed class RecurringWorkerExecutionStrategy(
             }
 
             var result = ToFinalResult(attemptLoop.RequiredAttempt);
+            if (worker.Recovery.Suspension is not null)
+            {
+                return this.CompletionRecorder.Complete(worker, result);
+            }
+
             consecutiveFailures = result.HasErrors ? consecutiveFailures + 1 : 0;
             var shouldContinue = ShouldContinue(recurrence, result.HasErrors, consecutiveFailures, out var circuitOpened);
-            var status = worker.CompleteRecurringIteration(result, shouldContinue);
+            var due = DateTimeOffset.UtcNow + recurrence.Interval;
+            if (shouldContinue)
+            {
+                await worker.PersistProgress(WorkerState.Waiting, 0, consecutiveFailures, cancellationToken, due);
+            }
+
+            var status = worker.CompleteRecurringIteration(result, shouldContinue, due);
 
             if (!shouldContinue)
             {

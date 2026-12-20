@@ -20,7 +20,8 @@ internal static class WorkableHttpWorkerRoutes
             IWorkRequestContextFactory requestContexts,
             CancellationToken cancellationToken) =>
         {
-            if (!WorkableHttpRouteBinding.TryParseAction(action, out var parsedAction))
+            if (!WorkableHttpRouteBinding.TryParseAction(action, out var parsedAction) ||
+                parsedAction is WorkAction.Approve or WorkAction.Reject or WorkAction.Resolve)
             {
                 return Results.BadRequest(new
                 {
@@ -77,6 +78,19 @@ internal static class WorkableHttpWorkerRoutes
                 requestContexts);
             var result = await workers.Execute(session, new WorkerId(workerId), parsedAction, request, cancellationToken);
             return WorkableHttpRouteResults.ToActionHttpResult(result);
+        });
+
+        group.MapGet("/workers/{workerId:guid}/approvals", async (
+            Guid workerId, HttpContext httpContext, WorkableHttpTopologyResolver topology,
+            IWorkRequestContextFactory requestContexts, CancellationToken cancellationToken) =>
+        {
+            if (!WorkableHttpRouteResults.TryResolveSystem(httpContext, topology, out var system, out var notFound))
+            {
+                return notFound;
+            }
+
+            var session = await WorkableHttpRequestContext.CreateSession(httpContext, system, requestContexts);
+            return Results.Ok(await session.Workers.ApprovalHistory(new WorkerId(workerId), cancellationToken));
         });
 
         group.MapPost("/workers/{workerId:guid}/reconfigure", async (

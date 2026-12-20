@@ -122,4 +122,10 @@ public sealed record WorkerSnapshot(
     /// Gets the next scheduled run time when the worker is waiting to run again.
     /// </summary>
     public DateTimeOffset? NextRunAt { get; init; }
+
+    /// <summary>Pending decision, visible only to readers of this worker.</summary>
+    public WorkSuspension? Suspension { get; init; }
+
+    /// <summary>Time of the last checkpoint, excluding its payload.</summary>
+    public DateTimeOffset? CheckpointAt { get; init; }
 }

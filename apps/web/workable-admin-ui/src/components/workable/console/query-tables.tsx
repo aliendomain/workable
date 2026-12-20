@@ -431,6 +431,7 @@ export function getWorkerActions(state: WorkerState): WorkAction[] {
     case "Waiting":
     case "Retrying":
       return ["Pause", "Push", "Cancel"];
+    case "Suspended":
     case "Interrupted":
       return ["Cancel"];
     case "Canceled":

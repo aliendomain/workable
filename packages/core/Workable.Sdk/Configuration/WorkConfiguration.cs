@@ -83,4 +83,7 @@ public sealed record WorkConfiguration(
     /// <returns>The merged configuration.</returns>
     public WorkConfiguration Merge(WorkConfiguration? overrides)
         => this.MergeRuntimeOptions(overrides);
+
+    /// <summary>Gets the definition-owned worker progress and approval policy.</summary>
+    public WorkLifecycleConfiguration Lifecycle { get; init; } = new();
 }

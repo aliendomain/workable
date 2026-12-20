@@ -6,6 +6,18 @@ namespace Workable;
 /// </summary>
 public interface IWorkConfigurationBuilder
 {
+    /// <summary>Save typed progress between attempts of a non-recurring worker.</summary>
+    IWorkConfigurationBuilder EnableCheckpoints();
+
+    /// <summary>Allow executors to suspend until an authorized decision arrives.</summary>
+    IWorkConfigurationBuilder EnableSuspensions();
+
+    /// <summary>Require a decision before the first execution.</summary>
+    IWorkConfigurationBuilder RequireApproval(TimeSpan? lifetime = null, bool allowSelfApproval = false);
+
+    /// <summary>Set the compatibility version of checkpoints and approvals.</summary>
+    IWorkConfigurationBuilder LifecycleVersion(int version);
+
     /// <summary>
     /// Replaces the work start behavior.
     /// </summary>

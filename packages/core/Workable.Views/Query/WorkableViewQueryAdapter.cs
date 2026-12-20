@@ -351,6 +351,8 @@ public class WorkableViewQueryAdapter
                 ProfilingEnabled = worker.Options.ProfilingEnabled,
                 ProfilingCaptureMode = worker.Options.ProfilingCaptureMode,
                 CanToggleFullProfileCapture = CanToggleFullProfileCapture(session, worker),
+                CheckpointAt = worker.CheckpointAt,
+                Suspension = worker.Suspension,
                 WorkflowRunId = worker.WorkflowRunId,
             },
             worker.Input,
@@ -508,6 +510,8 @@ public class WorkableViewQueryAdapter
                 ProfilingEnabled = worker.Options.ProfilingEnabled,
                 ProfilingCaptureMode = worker.Options.ProfilingCaptureMode,
                 CanToggleFullProfileCapture = CanToggleFullProfileCapture(session, worker),
+                CheckpointAt = worker.CheckpointAt,
+                Suspension = worker.Suspension,
                 WorkflowRunId = worker.WorkflowRunId,
             },
             latestIteration is null

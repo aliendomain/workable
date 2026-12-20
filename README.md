@@ -10,6 +10,8 @@ That split lets teams add work near the feature that needs it without forcing ev
 
 Workable also gives applications a path to expose the same authored work through more than one channel. Direct .NET callers, HTTP endpoints, MCP clients, and realtime SignalR clients can all work against the same catalog while preserving request context, structured outcomes, worker history, and invocation rules.
 
+See [durable worker recovery](docs/guides/configuration/worker-lifecycle.md) for checkpoints, suspension, review and auditing.
+
 ## Why Use Workable?
 
 - Define work once and invoke it through .NET, HTTP, or MCP when those channels are enabled.

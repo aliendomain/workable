@@ -8,7 +8,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Workable.SqlServer;
 
-internal sealed class WorkableSqlServerQueueDurabilityStore : IWorkPersistenceStore
+internal sealed partial class WorkableSqlServerQueueDurabilityStore : IWorkPersistenceStore, IWorkLifecycleStore
 {
     private const string RequiredDmlSetOptions = """
 SET ANSI_NULLS ON;
@@ -595,8 +595,8 @@ IF @RequiresClaimLock = 0
 	        LeaseExpiresAt = @LeaseExpiresAt
 	    OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt
 	    INTO @Claimed
-	    FROM {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
-	    INNER JOIN @Ready ready
+	    FROM @Ready ready
+	    INNER LOOP JOIN {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	        ON ready.WorkerId = queue.WorkerId
 	    WHERE queue.Disposition = N'Ready'
 	      AND queue.HasPersistentConcurrency = 0
@@ -706,6 +706,13 @@ ready AS
     END CATCH;
 END;
 
+    -- Queue deletion removes recovery before it deletes entry payloads.
+    -- Finish reading recovery before touching entries to preserve that lock order.
+    DECLARE @Recovered TABLE (WorkerId uniqueidentifier NOT NULL PRIMARY KEY, RecoveryJson nvarchar(max) NOT NULL);
+    INSERT @Recovered (WorkerId, RecoveryJson)
+    SELECT r.WorkerId, r.RecoveryJson
+    FROM @Claimed c INNER JOIN {this.Schema}.WorkRecovery r ON r.WorkerId = c.WorkerId;
+
 	-- Read queue-owned result fields from @Claimed instead of rejoining the queue table.
 	-- Cleanup locks queue rows before entry rows; a queue rejoin here could let the
 	-- result reader take entry locks first and complete the opposite lock-order cycle.
@@ -716,10 +723,14 @@ END;
 	       entries.ConfigurationJson,
 	       entries.OriginJson,
 	       entries.WorkflowProvenanceJson,
-	       claimed.CreatedAt
-	FROM @Claimed claimed
-	INNER JOIN {this.entriesTable} entries
-	    ON entries.WorkerId = claimed.WorkerId;
+	       claimed.CreatedAt,
+           recovery.RecoveryJson
+    FROM @Claimed claimed
+    LEFT JOIN @Recovered recovery ON recovery.WorkerId = claimed.WorkerId
+    -- Seek only this batch. A scan can take shared locks on unrelated rows
+    -- being removed concurrently by another completed batch.
+    INNER LOOP JOIN {this.entriesTable} entries WITH (FORCESEEK, INDEX(PK_WorkableWorkEntries))
+        ON entries.WorkerId = claimed.WorkerId;
 """;
                 Add(command, "@BatchSize", request.BatchSize);
                 Add(command, "@WorkSystemName", NormalizeWorkSystemName(request.WorkSystemName));
@@ -751,6 +762,7 @@ END;
                             reader.GetFieldValue<DateTimeOffset>(7))
                         {
                             WorkflowProvenance = Deserialize<WorkflowProvenance>(reader, 6),
+                            Recovery = Deserialize<WorkRecovery>(reader, 8) ?? new WorkRecovery(),
                         });
                     }
 
@@ -1101,14 +1113,18 @@ WITH
 
 	    DELETE queue
 	    OUTPUT deleted.WorkerId, deleted.LeaseId INTO @DeletedQueueWorkers
-	    FROM {this.queueTable} queue
-	    INNER JOIN @CleanupWorkers workers
+	    FROM @CleanupWorkers workers
+	    INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	        ON workers.WorkerId = queue.WorkerId
 	       AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
 
+	    DELETE recovery
+	    FROM {this.Schema}.WorkRecovery recovery
+	    INNER JOIN @DeletedQueueWorkers deletedQueue ON deletedQueue.WorkerId = recovery.WorkerId;
+
 	    DELETE entries
-	    FROM {this.entriesTable} entries
-	    INNER JOIN @CleanupWorkers workers
+	    FROM @CleanupWorkers workers
+	    INNER LOOP JOIN {this.entriesTable} entries WITH (ROWLOCK, INDEX(PK_WorkableWorkEntries))
 	        ON workers.WorkerId = entries.WorkerId
 	    LEFT JOIN @DeletedQueueWorkers deletedQueue
 	        ON deletedQueue.WorkerId = workers.WorkerId
@@ -1186,14 +1202,18 @@ WITH
 
 	DELETE queue
 	OUTPUT deleted.WorkerId, deleted.LeaseId INTO @DeletedQueueWorkers
-	FROM {this.queueTable} queue
-	INNER JOIN @CleanupWorkers workers
+	FROM @CleanupWorkers workers
+	INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	    ON workers.WorkerId = queue.WorkerId
 	   AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
 
+	DELETE recovery
+	FROM {this.Schema}.WorkRecovery recovery
+	INNER JOIN @DeletedQueueWorkers deletedQueue ON deletedQueue.WorkerId = recovery.WorkerId;
+
 	DELETE entries
-	FROM {this.entriesTable} entries
-	INNER JOIN @CleanupWorkers workers
+	FROM @CleanupWorkers workers
+	INNER LOOP JOIN {this.entriesTable} entries WITH (ROWLOCK, INDEX(PK_WorkableWorkEntries))
 	    ON workers.WorkerId = entries.WorkerId
 	LEFT JOIN @DeletedQueueWorkers deletedQueue
 	    ON deletedQueue.WorkerId = workers.WorkerId

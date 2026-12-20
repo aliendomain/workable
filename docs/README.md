@@ -34,6 +34,7 @@ Start with [Getting Started](guides/getting-started.md) if you are evaluating wh
   - [Retention Configuration](guides/configuration/retention.md): automatic purge timing and final-worker count cleanup.
   - [System Settings](guides/configuration/system-settings.md): startup-only limits for admission capacity, retained final workers, iteration status replay, payload size, and profiling.
   - [Concurrency Configuration](guides/configuration/concurrency.md): capacity limits by definition, subject, or concurrency key.
+  - [Recovery, checkpoints, suspensions and approvals](guides/configuration/worker-lifecycle.md) covers saved progress, reviewer permissions and decision history.
   - [Queue Durability Configuration](guides/configuration/queue-durability.md): durable queueing, persistence-backed idempotency, and durable completion.
   - [Invocation Configuration](guides/configuration/invocation.md): channels allowed to start a work definition.
   - [Configuration Interactions](guides/configuration/interactions.md): non-obvious behavior when configuration types are combined.

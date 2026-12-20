@@ -34,11 +34,15 @@ internal abstract class RetryCapableWorkerExecutionStrategy(
 
     protected async Task<AttemptLoopResult> ExecuteAttemptLoop(WorkerRecord worker, CancellationToken cancellationToken)
     {
-        var retryAttempts = 0;
+        var retryAttempts = worker.Recovery.Retry;
         var transientRetry = worker.GetConfiguration().TransientRetry;
 
         while (true)
         {
+            if (worker.Recovery.State is WorkerState.Waiting or WorkerState.Retrying)
+            {
+                await worker.PersistProgress(WorkerState.Running, retryAttempts, worker.Recovery.Failures, cancellationToken);
+            }
             var attempt = await this.AttemptRunner.Execute(worker, retryAttempts, cancellationToken);
             if (!this.ShouldRetry(worker, attempt, retryAttempts, transientRetry))
             {
@@ -72,7 +76,9 @@ internal abstract class RetryCapableWorkerExecutionStrategy(
         var retryResult = attempt.IsExceptionFailure
             ? WorkExecutionResult.Failure([attempt.RequiredExceptionFailureMessage])
             : attempt.RequiredResult;
-        worker.CompleteRetryIteration(retryResult, retryDelay, nextRetryAttempt);
+        var due = DateTimeOffset.UtcNow + retryDelay;
+        await worker.PersistProgress(WorkerState.Retrying, nextRetryAttempt, worker.Recovery.Failures, cancellationToken, due);
+        worker.CompleteRetryIteration(retryResult, retryDelay, nextRetryAttempt, due);
         this.WorkerEvents.IterationFailed(worker);
         if (attempt.IsExceptionFailure)
         {

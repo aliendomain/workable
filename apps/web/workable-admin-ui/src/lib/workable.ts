@@ -744,7 +744,17 @@ export type WorkWorkerOverviewRecentIteration = {
   executionDuration?: string | null;
 };
 
+export type WorkSuspension = {
+  id: string;
+  details: string;
+  isApproval: boolean;
+  requestedAt: string;
+  expiresAt?: string | null;
+};
+
 export type WorkWorkerOverviewWorker = {
+  checkpointAt?: string | null;
+  suspension?: WorkSuspension | null;
   workerId: { value: string };
   revision: number;
   stateSequence: number;
@@ -1003,6 +1013,7 @@ export type WorkerStatusSummary = {
 
 export type WorkKeyKind = "Subject" | "ConcurrencyKey" | "Identifier";
 export type WorkCompletionStatus =
+  | "Suspended"
   | "Executing"
   | "Completed"
   | "Failed"
@@ -1298,6 +1309,7 @@ export type WorkActionOutcome = {
 };
 
 export type WorkerState =
+  | "Suspended"
   | "Queued"
   | "Running"
   | "Waiting"

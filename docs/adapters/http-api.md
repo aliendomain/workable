@@ -957,7 +957,11 @@ Content-Type: application/json
 }
 ```
 
-The action route supports `Start`, `Pause`, `Cancel`, `Push`, and `Purge`. `description` remains the public wire name and is mapped to `WorkerActionRequest.Reason`. Workable records it as the action history's `RequestContext.Description`; for an accepted cancel of running code, the same value is available to executor code through `IWorkExecutionContext.CancellationRequestContext.Description` before the execution token is signaled.
+Use `POST /workable/workers/{workerId}/actions/approve`, `reject` or `resolve` with a body such as `{"revision":4,"description":"Verified the destination."}`. These single-worker actions require a current revision, an authenticated actor ID, the matching permission and a nonblank description up to 4,096 characters. Resolve supplies a requested answer. Approval and rejection require a different actor by default. Bulk endpoints reject these three actions.
+
+`GET /workable/workers/{workerId}/approvals` returns retained, host-projected decisions even after worker cleanup. Expired records are omitted. A work administrator without a matching decision grant receives HTTP 403 on a visible worker decision. Authorized sessions need diagnostics access and read permission for the definition. Treat the submitted input in these records as sensitive. See [reviewing a worker](../guides/configuration/worker-lifecycle.md).
+
+The action route also supports `Start`, `Pause`, `Cancel`, `Push`, and `Purge`. `description` remains the public wire name and is mapped to `WorkerActionRequest.Reason`. Workable records it as the action history's `RequestContext.Description`; for an accepted cancel of running code, the same value is available to executor code through `IWorkExecutionContext.CancellationRequestContext.Description` before the execution token is signaled.
 
 Apply a worker action to all workers in the system.
 

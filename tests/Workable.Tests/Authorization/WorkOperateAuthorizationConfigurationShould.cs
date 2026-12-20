@@ -28,14 +28,13 @@ public sealed class WorkOperateAuthorizationConfigurationShould
 
         foreach (var action in Enum.GetValues<WorkOperateAction>())
         {
-            Assert.True(configuration.EvaluateWorkerAction(
-                Groups("operators"),
-                false,
-                Definition,
-                "worker-1",
-                input: null,
-                action,
-                RequestContext).IsAllowed);
+            var ordinary = action is not (WorkOperateAction.Approve or WorkOperateAction.Reject or WorkOperateAction.Resolve);
+            Assert.Equal(ordinary, configuration.EvaluateWorkerAction(
+                Groups("operators"), false, Definition, "worker-1", null, action, RequestContext).IsAllowed);
+            Assert.Equal(ordinary, configuration.EvaluateWorkerAction(
+                Groups(), true, Definition, "worker-1", null, action, RequestContext).IsAllowed);
+            Assert.Equal(ordinary, WorkOperateAuthorizationConfiguration.None.EvaluateWorkerAction(
+                Groups(), true, Definition, "worker-1", null, action, RequestContext).IsAllowed);
         }
 
         var unsupported = Assert.Throws<InvalidOperationException>(() => configuration.EvaluateWorkerAction(
@@ -313,4 +312,14 @@ public sealed class WorkOperateAuthorizationConfigurationShould
     private sealed record RequirementInput(string Value);
 
     private sealed class GenericType<T>;
+
+    [Fact]
+    public void OrdinaryOperationMasksPreserveLegacyGrantsWithoutAnyReviewPrivileges()
+    {
+        Assert.Equal((WorkOperationPermissions)62, WorkOperationPermissions.WorkerActions);
+        Assert.Equal((WorkOperationPermissions)255, WorkOperationPermissions.Operate);
+        Assert.Equal((WorkOperationPermissions)256, WorkOperationPermissions.Approve);
+        Assert.Equal((WorkOperationPermissions)512, WorkOperationPermissions.Reject);
+        Assert.Equal((WorkOperationPermissions)1024, WorkOperationPermissions.Resolve);
+    }
 }

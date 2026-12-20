@@ -284,6 +284,11 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
 
         var executionToken = getSystemExecutionToken();
+        if (this.activeStore is IWorkLifecycleStore history)
+        {
+            _ = Task.Run(() => this.RunApprovalRetention(history, executionToken), CancellationToken.None);
+        }
+
         this.readerTask = Task.Run(() => this.RunReader(executionToken), CancellationToken.None);
         if (this.activeStore.SupportsFailedWorkerRecovery)
         {
@@ -454,6 +459,29 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
 
         this.QueueCleanup(workerId, WorkQueueDurabilityCleanupKind.DeleteFinal);
+    }
+
+    private async Task RunApprovalRetention(IWorkLifecycleStore history, CancellationToken token)
+    {
+        do
+        {
+            try
+            {
+                while (await history.DeleteExpiredApprovals(workSystemName, token) > 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception error)
+            {
+                this.effectiveLogger.LogWarning(error, "Approval history cleanup failed for {WorkSystemName}. Retrying in one minute.", workSystemName);
+            }
+        }
+        while (await this.DelayUnlessStopping(TimeSpan.FromMinutes(1), token));
     }
 
     private async Task RunReader(CancellationToken cancellationToken)

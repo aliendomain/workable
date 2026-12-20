@@ -34,6 +34,7 @@ public sealed class WorkableMcpToolRouter(
     private static readonly WorkflowRunViewAdapter WorkflowViews = new();
 
     private const string QueryWorkersTool = "workable_query_workers";
+    private const string ApprovalHistoryTool = "workable_get_approval_history";
     private const string GetWorkerTool = "workable_get_worker";
     private const string GetWorkerIterationTool = "workable_get_worker_iteration";
     private const string QueryWorkerIterationsTool = "workable_query_worker_iterations";
@@ -57,6 +58,9 @@ public sealed class WorkableMcpToolRouter(
     private const string PauseWorkerTool = "workable_pause_worker";
     private const string CancelWorkerTool = "workable_cancel_worker";
     private const string PushWorkerTool = "workable_push_worker";
+    private const string ResolveWorkerTool = "workable_resolve_worker";
+    private const string RejectWorkerTool = "workable_reject_worker";
+    private const string ApproveWorkerTool = "workable_approve_worker";
     private const string PurgeWorkerTool = "workable_purge_worker";
     private const string ReconfigureWorkDefinitionTool = "workable_reconfigure_work_definition";
 
@@ -64,6 +68,7 @@ public sealed class WorkableMcpToolRouter(
         new Dictionary<string, QueryToolKind>(StringComparer.Ordinal)
         {
             [QueryWorkersTool] = QueryToolKind.QueryWorkers,
+            [ApprovalHistoryTool] = QueryToolKind.ApprovalHistory,
             [GetWorkerTool] = QueryToolKind.GetWorker,
             [GetWorkerIterationTool] = QueryToolKind.GetWorkerIteration,
             [QueryWorkerIterationsTool] = QueryToolKind.QueryWorkerIterations,
@@ -92,6 +97,9 @@ public sealed class WorkableMcpToolRouter(
             [PauseWorkerTool] = ActionToolKind.PauseWorker,
             [CancelWorkerTool] = ActionToolKind.CancelWorker,
             [PushWorkerTool] = ActionToolKind.PushWorker,
+            [ResolveWorkerTool] = ActionToolKind.ResolveWorker,
+            [RejectWorkerTool] = ActionToolKind.RejectWorker,
+            [ApproveWorkerTool] = ActionToolKind.ApproveWorker,
             [PurgeWorkerTool] = ActionToolKind.PurgeWorker,
             [ReconfigureWorkDefinitionTool] = ActionToolKind.ReconfigureWorkDefinition,
         };
@@ -108,6 +116,9 @@ public sealed class WorkableMcpToolRouter(
             [PauseWorkerTool] = static access => access.CanPauseWorker,
             [CancelWorkerTool] = static access => access.CanCancelWorker,
             [PushWorkerTool] = static access => access.CanPushWorker,
+            [ResolveWorkerTool] = static access => access.CanResolveWorker,
+            [RejectWorkerTool] = static access => access.CanRejectWorker,
+            [ApproveWorkerTool] = static access => access.CanApproveWorker,
             [PurgeWorkerTool] = static access => access.CanPurgeWorker,
             [ReconfigureWorkDefinitionTool] = static access => access.CanReconfigureDefinition,
         };
@@ -248,6 +259,9 @@ public sealed class WorkableMcpToolRouter(
                 {
                     case QueryToolKind.QueryWorkers:
                         return ToToolResult(await session.Query.Workers(ToWorkerCriteria(arguments), cancellationToken: cancellationToken));
+                    case QueryToolKind.ApprovalHistory:
+                        return ToToolResult(await session.Workers.ApprovalHistory(
+                            new WorkerId(ReadRequiredGuid(arguments, "workerId")), cancellationToken));
                     case QueryToolKind.GetWorker:
                     {
                         var workerId = ReadRequiredGuid(arguments, "workerId");
@@ -491,6 +505,9 @@ public sealed class WorkableMcpToolRouter(
                     case ActionToolKind.PauseWorker:
                     case ActionToolKind.CancelWorker:
                     case ActionToolKind.PushWorker:
+                    case ActionToolKind.ResolveWorker:
+                    case ActionToolKind.RejectWorker:
+                    case ActionToolKind.ApproveWorker:
                     case ActionToolKind.PurgeWorker:
                     {
                         var workerId = new WorkerId(ReadRequiredGuid(arguments, "workerId"));
@@ -502,12 +519,16 @@ public sealed class WorkableMcpToolRouter(
                             ActionToolKind.PauseWorker => WorkAction.Pause,
                             ActionToolKind.CancelWorker => WorkAction.Cancel,
                             ActionToolKind.PushWorker => WorkAction.Push,
+                            ActionToolKind.ResolveWorker => WorkAction.Resolve,
+                            ActionToolKind.RejectWorker => WorkAction.Reject,
+                            ActionToolKind.ApproveWorker => WorkAction.Approve,
                             _ => WorkAction.Purge,
                         };
                         var actionSession = await system.CreateSession(
                             WithDescription(requestContext, ReadString(arguments, "description")),
                             cancellationToken);
-                        return ToToolResult(await actionSession.Workers.Execute(version, action, cancellationToken));
+                        return ToToolResult(await actionSession.Workers.Execute(version,
+                            new WorkerActionRequest(action, ReadString(arguments, "description")), cancellationToken));
                     }
                     case ActionToolKind.ReconfigureWorkDefinition:
                     {
@@ -616,6 +637,12 @@ public sealed class WorkableMcpToolRouter(
                 QueryWorkersTool,
                 "Find workers by work name, state, subject, concurrency key, identifier, selected configuration flags, time range, and paging. Use this before worker actions when you need the current worker id and revision.",
                 WorkerQuerySchema,
+                null,
+                WorkableMcpServerToolKind.Query),
+            new(
+                ApprovalHistoryTool,
+                "List retained approval decisions for one worker. Requires diagnostics and read access.",
+                """{"type":"object","properties":{"workerId":{"type":"string"}},"required":["workerId"],"additionalProperties":false}""",
                 null,
                 WorkableMcpServerToolKind.Query),
             new(
@@ -772,6 +799,24 @@ public sealed class WorkableMcpToolRouter(
                 null,
                 WorkableMcpServerToolKind.Action),
             new(
+                ApproveWorkerTool,
+                "Approve one pending worker request. Supply the current worker id, revision and a description containing the decision reason or requested response.",
+                DecisionSchema,
+                null,
+                WorkableMcpServerToolKind.Action),
+            new(
+                RejectWorkerTool,
+                "Reject one pending worker request. Supply the current worker id, revision and a description containing the decision reason or requested response.",
+                DecisionSchema,
+                null,
+                WorkableMcpServerToolKind.Action),
+            new(
+                ResolveWorkerTool,
+                "Resolve one pending worker request. Supply the current worker id, revision and a description containing the decision reason or requested response.",
+                DecisionSchema,
+                null,
+                WorkableMcpServerToolKind.Action),
+            new(
                 PushWorkerTool,
                 "Skip the current recurrence wait and begin the next iteration immediately. Only valid for a recurring worker in the waiting state. Requires the current worker id and revision.",
                 WorkerActionSchema,
@@ -798,6 +843,7 @@ public sealed class WorkableMcpToolRouter(
     private enum QueryToolKind
     {
         QueryWorkers,
+        ApprovalHistory,
         GetWorker,
         GetWorkerIteration,
         QueryWorkerIterations,
@@ -825,6 +871,9 @@ public sealed class WorkableMcpToolRouter(
         PauseWorker,
         CancelWorker,
         PushWorker,
+        ResolveWorker,
+        RejectWorker,
+        ApproveWorker,
         PurgeWorker,
         ReconfigureWorkDefinition,
     }
@@ -837,6 +886,7 @@ public sealed class WorkableMcpToolRouter(
     private static bool IsWorkQueryTool(string toolName)
         => toolName is
             QueryWorkersTool or
+            ApprovalHistoryTool or
             GetWorkerTool or
             GetWorkerIterationTool or
             QueryWorkerIterationsTool or
@@ -1712,6 +1762,10 @@ public sealed class WorkableMcpToolRouter(
           },
           "additionalProperties": false
         }
+        """;
+
+    private const string DecisionSchema = """
+        {"type":"object","properties":{"workerId":{"type":"string"},"revision":{"type":"integer"},"description":{"type":"string","minLength":1,"maxLength":4096}},"required":["workerId","revision","description"],"additionalProperties":false}
         """;
 
     private const string WorkerActionSchema = """

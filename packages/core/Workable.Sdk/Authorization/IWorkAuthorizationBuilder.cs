@@ -2,6 +2,7 @@ namespace Workable;
 
 /// <summary>
 /// Configures discover, read, and operate authorization requirements for one work definition registration.
+/// Grant Approve, Reject and Resolve explicitly through the operation mask. Generic grants omit them.
 /// </summary>
 public interface IWorkAuthorizationBuilder
 {

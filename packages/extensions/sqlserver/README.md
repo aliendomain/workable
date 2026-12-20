@@ -11,6 +11,10 @@ See also:
 - [Queue Durability Configuration](../../../docs/guides/configuration/queue-durability.md)
 - [Configuration Interactions](../../../docs/guides/configuration/interactions.md)
 
+## Worker lifecycle
+
+Queue schema version 6 includes `WorkRecovery` and `WorkApprovalHistory`. The upgrade from version 5 adds an indexed, nullable `RetainUntil` to history. Existing decisions remain indefinitely. New decisions default to 24 hours from the terminal decision. Configure `WorkableSqlServerQueueDurabilityOptions.ApprovalHistory` to change the duration or project sensitive data before insertion. The runtime needs permission to delete expired history. Final cleanup deletes the recovery row in the same transaction as the owned queue entry. The audit table has independent retention and can contain submitted input. See [configuration and permissions](../../../docs/guides/configuration/worker-lifecycle.md).
+
 ## Runtime Configuration
 
 Register SQL Server for runtime schedules, persistent iteration logs, profiles, instrumentation summaries, and temporary capture rules without enabling durable queueing:

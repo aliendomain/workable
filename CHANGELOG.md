@@ -1,4 +1,5 @@
 # Changelog
+- [1.1.122026.1](releases/1.1.122026.1.md) - Durable worker recovery, checkpoints, suspension, explicit approval grants, and configurable decision history retention and redaction
 - [1.1.091326.1](releases/1.1.091326.1.md) - Durable runtime scheduling with one-time, interval, and cron timing, authorized management APIs, SQL Server persistence, admin UI controls, and dependency security updates
 - [1.1.083126.1](releases/1.1.083126.1.md) - Fail-open diagnostics health, host-scoped SQL schema initialization, bounded Entra token state, and admin UI and realtime reliability fixes
 - [1.1.082326.1](releases/1.1.082326.1.md) - Host-owned authentication, scoped discovery, SignalR hardening, secure admin sessions, and persistent diagnostics capture controls

@@ -743,8 +743,39 @@ BEGIN
 END
 GO
 
+IF OBJECT_ID(N'workable.WorkRecovery', N'U') IS NULL
+BEGIN
+    CREATE TABLE [workable].[WorkRecovery] (
+        WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
+        Generation bigint NOT NULL,
+        RecoveryJson nvarchar(max) NOT NULL
+    );
+END
+IF OBJECT_ID(N'workable.WorkApprovalHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE [workable].[WorkApprovalHistory] (
+        RequestId uniqueidentifier NOT NULL PRIMARY KEY,
+        WorkSystemName nvarchar(256) NOT NULL,
+        WorkerId uniqueidentifier NOT NULL,
+        DecidedAt datetimeoffset NOT NULL,
+        DecisionJson nvarchar(max) NOT NULL
+    );
+    CREATE INDEX IX_WorkApprovalHistory_Worker ON [workable].[WorkApprovalHistory](WorkSystemName, WorkerId, DecidedAt);
+END
+GO
+
+IF COL_LENGTH(N'workable.WorkApprovalHistory', N'RetainUntil') IS NULL
+    ALTER TABLE [workable].[WorkApprovalHistory] ADD RetainUntil datetimeoffset NULL;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'workable.WorkApprovalHistory')
+    AND name = N'IX_WorkApprovalHistory_Retention')
+    CREATE INDEX IX_WorkApprovalHistory_Retention ON [workable].[WorkApprovalHistory](WorkSystemName, RetainUntil)
+        WHERE RetainUntil IS NOT NULL;
+GO
+
 MERGE [workable].[SchemaVersion] WITH (HOLDLOCK) AS target
-USING (SELECT N'QueueDurability' AS Component, 4 AS Version) AS source
+USING (SELECT N'QueueDurability' AS Component, 6 AS Version) AS source
 ON target.Component = source.Component
 WHEN MATCHED THEN UPDATE SET Version = source.Version, UpdatedAt = SYSDATETIMEOFFSET()
 WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Component, source.Version, SYSDATETIMEOFFSET());
