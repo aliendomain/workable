@@ -404,7 +404,7 @@ Workflow runs use these public statuses:
 - `Failed`
 - `Canceled`
 
-`Paused` means the workflow accepted a pause request and stopped before dispatching later steps. `Blocked` means one or more child workers settled unsuccessfully, or a canceled `DispatchEach(...)` child used the `Block` policy. Failed child workers that are restarted and later complete successfully cause the workflow to resume automatically. A canceled child is already final, so starting a workflow blocked by that cancellation does not make the child successful; an operator can leave the run blocked for inspection or cancel the workflow run.
+`Paused` means the workflow accepted a pause request and stopped before dispatching later steps. `Blocked` can mean a child failed, paused or suspended, or a canceled `DispatchEach(...)` child used the `Block` policy. When a child requests a response, resolve the suspension on that child. The workflow waits for the same child to complete and then continues automatically without dispatching a replacement. Failed child workers that are restarted and later complete successfully cause the workflow to resume automatically. A canceled child is already final, so starting a workflow blocked by that cancellation does not make the child successful; an operator can leave the run blocked for inspection or cancel the workflow run.
 
 Workflow actions follow the workflow-run status:
 

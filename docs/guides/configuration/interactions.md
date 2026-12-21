@@ -64,6 +64,8 @@ With `StartAndReturnAfterStarted`, a queue call waits until the worker actually 
 
 With `DoNotStart`, queueing accepts the worker but leaves it queued. Concurrency capacity is reserved when the worker is started, not when the worker is accepted.
 
+After an operator starts a durable worker, a recovered retry continues at its saved deadline subject to available capacity. A newly queued `DoNotStart` worker still waits for a start command. See [worker recovery](worker-lifecycle.md).
+
 Manual start honors `OverrideBehavior`.
 
 - `Strict` requires capacity before a manual start can move the worker to execution.

@@ -591,8 +591,11 @@ IF @RequiresClaimLock = 0
 
 	;WITH candidates AS
 	    (
-	        SELECT queue.*
+	        SELECT queue.*,
+            CASE WHEN JSON_VALUE(saved.RecoveryJson, '$.state') IN
+                (N'Paused', N'Pausing', N'Suspended', N'Canceled', N'Completed') THEN 1 ELSE 0 END AS OwnershipOnly
 	        FROM {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK)
+            LEFT JOIN {this.Schema}.WorkRecovery saved ON saved.WorkerId = queue.WorkerId
 	        WHERE queue.WorkSystemName = @WorkSystemName
 	          AND queue.Disposition = N'Ready'
 	          AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now)
@@ -603,6 +606,7 @@ IF @RequiresClaimLock = 0
             ROW_NUMBER() OVER
             (
                 PARTITION BY
+                    candidates.OwnershipOnly,
                     candidates.WorkSystemName,
                     candidates.DefinitionName,
                     candidates.ConcurrencyScope,
@@ -642,9 +646,10 @@ ready AS
     (
 	        SELECT TOP (@BatchSize)
 	            ranked.WorkerId,
-	            ranked.HasPersistentConcurrency
+	            ranked.HasPersistentConcurrency,
+                ranked.OwnershipOnly
 	        FROM ranked
-	        WHERE ranked.HasPersistentConcurrency = 0
+	        WHERE ranked.HasPersistentConcurrency = 0 OR ranked.OwnershipOnly = 1
 	           OR
 	           (
 	               ranked.ConcurrencyMaximumCapacity > 0
@@ -656,6 +661,7 @@ ready AS
 	SET LeaseId = @LeaseId,
 	    LeaseExpiresAt = @LeaseExpiresAt,
 	    ConcurrencyBucket = CASE
+	        WHEN ready.OwnershipOnly = 1 THEN NULL
 	        WHEN ready.HasPersistentConcurrency = 1 THEN N'Executing'
 	        ELSE ConcurrencyBucket
 	    END

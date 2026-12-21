@@ -1054,8 +1054,7 @@ internal sealed partial class WorkerRecord(
     {
         lock (this.sync)
         {
-            if (!TryGetConcurrencyCapacityBucketLocked(this.State, this.Configuration, this.IsStartDeferred, out var bucket) ||
-                bucket is null)
+            if (!this.TryGetConcurrencyCapacityBucketLocked(out var bucket))
             {
                 return false;
             }
@@ -1071,7 +1070,7 @@ internal sealed partial class WorkerRecord(
         lock (this.sync)
         {
             scope = this.Configuration.Coordination.Concurrency.Scope;
-            return TryGetConcurrencyCapacityBucketLocked(this.State, this.Configuration, this.IsStartDeferred, out bucket);
+            return this.TryGetConcurrencyCapacityBucketLocked(out bucket);
         }
     }
 
@@ -1553,24 +1552,22 @@ internal sealed partial class WorkerRecord(
     private void MarkUpdated()
         => this.UpdatedAt = DateTimeOffset.UtcNow;
 
-    private bool ShouldStartAutomatically()
-        => this.Configuration.Start.Policy != WorkStartPolicy.DoNotStart;
+    internal bool ShouldStartAutomatically()
+        // A recovered retry or recurrence continues an execution already started by an operator.
+        => this.Configuration.Start.Policy != WorkStartPolicy.DoNotStart || this.Recovery.State == WorkerState.Running;
 
-    private static bool TryGetConcurrencyCapacityBucketLocked(
-        WorkerState state,
-        WorkConfiguration configuration,
-        bool isStartDeferred,
+    private bool TryGetConcurrencyCapacityBucketLocked(
         [NotNullWhen(true)] out WorkConcurrencyCapacityBucket? bucket)
     {
-        if (!configuration.Coordination.IsConcurrencyEnabled)
+        if (!this.Configuration.Coordination.IsConcurrencyEnabled)
         {
             bucket = null;
             return false;
         }
 
-        if (state == WorkerState.Queued)
+        if (this.State == WorkerState.Queued)
         {
-            if (configuration.Start.Policy == WorkStartPolicy.DoNotStart || isStartDeferred)
+            if (!this.ShouldStartAutomatically() || this.IsStartDeferred)
             {
                 bucket = null;
                 return false;
@@ -1580,7 +1577,7 @@ internal sealed partial class WorkerRecord(
             return true;
         }
 
-        bucket = state switch
+        bucket = this.State switch
         {
             WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Pausing or WorkerState.Interrupting or WorkerState.Canceling => WorkConcurrencyCapacityBucket.Executing,
             WorkerState.Paused or WorkerState.Suspended => WorkConcurrencyCapacityBucket.Paused,

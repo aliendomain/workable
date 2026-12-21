@@ -245,7 +245,7 @@ Calling `WorkAction.Cancel` is an explicit final decision. A canceled worker rea
 
 Stopping a Workable system interrupts active work instead. Queued, running, waiting, and retrying workers move through `Interrupting` or `Interrupted`, record `WorkCompletionStatus.Interrupted`, and publish `worker.interrupted`. `Interrupted` is not final, so durable rows are not deleted. If the process stops before the work later completes or is explicitly canceled, another runtime can replay the row after its lease expires.
 
-SQL Server and other lifecycle-aware providers restore paused workers as paused. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
+SQL Server and other lifecycle-aware providers restore paused workers as paused. Lifecycle stores enforcing execution limits should keep a live `Pausing` worker's reservation until the executor exits. On lease handoff, claim ownership of a saved pause, suspension or terminal cleanup independently of execution capacity. Reserve capacity before resuming execution. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
 
 Executor code receives the normal `CancellationToken` for cooperative shutdown, and can distinguish interruption from API cancellation through `IWorkExecutionContext.IsInterrupted` and `IWorkExecutionContext.InterruptionReason`:
 

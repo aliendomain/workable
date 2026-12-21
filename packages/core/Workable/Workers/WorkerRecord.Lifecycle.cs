@@ -68,10 +68,10 @@ internal sealed partial class WorkerRecord
             await this.Commit(this.recovery with { State = WorkerState.Suspended, Suspension = request }, null, "requested", token, token);
         }
 
-        if (saved?.State is WorkerState.Paused or WorkerState.Suspended && this.Configuration.Coordination.IsConcurrencyEnabled)
+        // A replacement owner has no executor to unwind. Finish the previous owner's pause.
+        if (saved?.State == WorkerState.Pausing)
         {
-            // A fresh queue claim reserved execution capacity. A held worker must relinquish it.
-            await this.Commit(saved, null, "held", token, token);
+            await this.Commit(saved with { State = WorkerState.Paused }, null, "paused", token, token);
         }
 
         var current = this.recovery;
@@ -80,19 +80,50 @@ internal sealed partial class WorkerRecord
             throw new InvalidOperationException("The saved worker settings are incompatible with the registered definition.");
         }
 
+        // A live wait may have saved the disabled configuration just before shutdown.
+        if (current.State == WorkerState.Waiting && current.Configuration?.Recurrence is { IsEnabled: false })
+        {
+            await this.Commit(current with { State = WorkerState.Completed, DueAt = null, Sequence = current.Sequence + 1 },
+                null, "completed", token, token);
+            current = this.Recovery;
+        }
+
         this.Revision = current.Revision;
         this.StateSequence = current.Sequence;
         this.iterationSequence = current.Iteration;
-        if (current.State is WorkerState.Paused or WorkerState.Suspended or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Canceled)
+        if (current.State is WorkerState.Paused or WorkerState.Suspended or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Canceled or WorkerState.Completed)
         {
             this.State = current.State.Value;
             this.HasRecoveredDelay = this.State is WorkerState.Waiting or WorkerState.Retrying;
+            if (this.HasRecoveredDelay || this.State == WorkerState.Completed)
+            {
+                this.lastIterationSequence = current.Iteration;
+            }
+
             this.nextRunAt = current.DueAt;
             this.retryAttempt = current.Retry == 0 ? null : current.Retry;
         }
     }
 
-    internal Task SaveConfiguration()
+    internal async Task FinishPause()
+    {
+        await this.LifecycleLock.WaitAsync(CancellationToken.None);
+        try
+        {
+            // A later start or cancellation can already have superseded this pause.
+            if (this.State == WorkerState.Paused && this.Recovery.State == WorkerState.Pausing)
+            {
+                await this.Commit(this.Recovery with { State = WorkerState.Paused, Sequence = this.StateSequence },
+                    null, "paused", CancellationToken.None, this.systemLifetime);
+            }
+        }
+        finally
+        {
+            this.LifecycleLock.Release();
+        }
+    }
+
+    internal Task SaveConfiguration(bool stopRecurrence)
     {
         var config = this.Configuration;
         var settings = new WorkerReconfiguration(this.Options.ProfilingEnabled, config.Start, config.Coordination,
@@ -102,7 +133,10 @@ internal sealed partial class WorkerRecord
         };
         return this.Commit(this.Recovery with
         {
-            Configuration = settings, Revision = this.Revision, Sequence = this.StateSequence,
+            Configuration = settings, Revision = this.Revision,
+            Sequence = stopRecurrence ? this.StateSequence + 1 : this.StateSequence,
+            State = stopRecurrence ? WorkerState.Completed : this.Recovery.State,
+            DueAt = stopRecurrence ? null : this.Recovery.DueAt,
         }, null, "reconfigured", CancellationToken.None, this.systemLifetime);
     }
 

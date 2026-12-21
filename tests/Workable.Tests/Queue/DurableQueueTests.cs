@@ -1637,8 +1637,18 @@ public sealed partial class DurableQueueTests
     internal sealed class InMemoryDurableQueueStore : IWorkPersistenceStore, IWorkLifecycleStore
     {
         public bool CapacityAvailable { get; set; } = true;
+        public TaskCompletionSource ReservationDenied { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public Task<bool> TryReserveExecution(WorkQueueDurabilityLease lease, CancellationToken cancellationToken)
-            => Task.FromResult(this.CapacityAvailable);
+        {
+            var available = this.CapacityAvailable;
+            if (!available)
+            {
+                this.ReservationDenied.TrySetResult();
+            }
+
+            return Task.FromResult(available);
+        }
 
         internal Dictionary<WorkerId, WorkRecovery> Recovery { get; } = [];
         internal List<WorkApprovalRecord> Decisions { get; } = [];

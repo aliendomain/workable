@@ -3921,6 +3921,239 @@ FROM workable.WorkflowRuns;
         Assert.Equal(long.MaxValue, reader.GetInt64(5));
     }
 
+    private static WorkQueueDurabilityEnqueueRequest CapacityEntry(string system, string subject)
+        => CreateDurableEnqueueRequest(WorkSystemId.New(), system, WorkerId.New(), "limited", subject, null,
+            enableIdempotency: false) with
+        {
+            Configuration = DurablePersistenceConcurrencyConfiguration(
+                scope: WorkConcurrencyScope.PerDefinition, enableIdempotency: false),
+        };
+
+    [Fact]
+    public async Task LifecycleInteractionPauseRetainsSlotThroughExecutorCleanup()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string name = "pause-test";
+        var cleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+            .AddWorkableSystem(name, builder =>
+            {
+                builder.RequireAuthorization(false);
+                builder.AddWork(WorkDefinition.Create("limited"), async (_, _, token) =>
+                {
+                    try
+                    {
+                        started.TrySetResult();
+                        await Task.Delay(Timeout.Infinite, token);
+                    }
+                    finally
+                    {
+                        cleanup.TrySetResult();
+                        await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                    return WorkExecutionResult.Success();
+                }, config => config.QueueDurably(fallbackPollingInterval: TimeSpan.FromMinutes(1))
+                    .LimitConcurrency(1, scope: WorkConcurrencyScope.PerDefinition,
+                        blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                        limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart));
+            }).BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var store = provider.GetRequiredService<IWorkPersistenceStore>();
+        try
+        {
+            var handle = await system.Queue.Enqueue("limited", WorkInput.Empty.WithSubject(new WorkSubjectId("order", "first")));
+            await WaitWithTimeout(started.Task);
+            var id = RequiredWorkerId(handle);
+            await WaitForWorkerState(system, id, WorkerState.Running);
+            var pause = await system.Workers.Execute((await system.Query.Worker(id))!.Version, WorkAction.Pause);
+            Assert.True(pause.IsAccepted);
+            await WaitWithTimeout(cleanup.Task);
+            Assert.Equal(WorkerState.Pausing, pause.Worker!.State);
+            var second = CapacityEntry(name, "second");
+            await store.Enqueue(second);
+            var executions = new System.Collections.Concurrent.ConcurrentQueue<WorkerId>();
+            await using var otherProvider = new ServiceCollection()
+                .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+                .AddWorkableSystem(name, builder =>
+                {
+                    builder.RequireAuthorization(false);
+                    builder.AddWork(WorkDefinition.Create("limited"), (context, _, _) =>
+                    {
+                        executions.Enqueue(context.WorkerId);
+                        return Task.FromResult(WorkExecutionResult.Success());
+                    }, config => config.QueueDurably()
+                        .LimitConcurrency(1, scope: WorkConcurrencyScope.PerDefinition,
+                            blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                            limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart));
+                }).BuildServiceProvider();
+            var other = otherProvider.GetRequiredService<IWorkSystemRegistry>().Default;
+            // Probe the competing host's actual claim while cleanup is held, without a timing-based negative assertion.
+            Assert.Empty(await ClaimReady(otherProvider.GetRequiredService<IWorkPersistenceStore>(), "other-host", 1, name));
+            release.TrySetResult();
+            await WaitForWorkerState(system, id, WorkerState.Paused);
+            await other.Start();
+            try
+            {
+                await WaitForWorkerState(other, second.WorkerId, WorkerState.Completed);
+                Assert.Equal(second.WorkerId, Assert.Single(executions));
+            }
+            finally
+            {
+                await other.Stop();
+            }
+        }
+        finally
+        {
+            release.TrySetResult();
+            await system.Stop();
+        }
+    }
+
+    [Theory]
+    [InlineData(WorkerState.Paused)]
+    [InlineData(WorkerState.Suspended)]
+    public async Task LifecycleInteractionReclaimHeldWithoutDisplacingActiveWorker(WorkerState state)
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string name = "reclaim-test";
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName).BuildServiceProvider();
+        var store = provider.GetRequiredService<IWorkPersistenceStore>();
+        var lifecycle = Assert.IsAssignableFrom<IWorkLifecycleStore>(store);
+        await store.Enqueue(CapacityEntry(name, "held"));
+        var prior = Assert.Single(await ClaimReady(store, "owner", 1, name)).Lease;
+        await lifecycle.Save(prior, new WorkRecovery(Generation: 1, State: state), null, default);
+        await store.Enqueue(CapacityEntry(name, "active"));
+        var active = Assert.Single(await ClaimReady(store, "other", 1, name)).Lease;
+        await using var connection = await this.OpenConnection();
+        await ExpireLease(connection, "held");
+        var replacement = Assert.Single(await ClaimReady(store, "replacement", 1, name));
+        Assert.Equal(prior.WorkerId, replacement.Lease.WorkerId);
+        Assert.Equal(state, replacement.Recovery!.State);
+        await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => lifecycle.Load(prior, default));
+        Assert.False(await lifecycle.TryReserveExecution(replacement.Lease, default));
+        await store.DeleteFinal([new WorkQueueDurabilityCleanupRequest(active.WorkerId, active)]);
+        Assert.True(await lifecycle.TryReserveExecution(replacement.Lease, default));
+    }
+
+    [Fact]
+    public async Task LifecycleInteractionExpiredApprovalIsAuditedWhileAnotherOwnerIsExecuting()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string name = "expiry-handoff";
+        var calls = 0;
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+            .AddWorkableSystem(name, builder =>
+            {
+                builder.RequireAuthorization(false);
+                builder.AddWork(WorkDefinition.Create("limited"), (_, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return Task.FromResult(WorkExecutionResult.Success());
+                }, config => config.QueueDurably()
+                    .LimitConcurrency(1, scope: WorkConcurrencyScope.PerDefinition,
+                        blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                        limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart));
+            }).BuildServiceProvider();
+        var store = provider.GetRequiredService<IWorkPersistenceStore>();
+        var lifecycle = Assert.IsAssignableFrom<IWorkLifecycleStore>(store);
+        await store.Enqueue(CapacityEntry(name, "expired"));
+        var lease = Assert.Single(await ClaimReady(store, "first", 1, name)).Lease;
+        var now = DateTimeOffset.UtcNow;
+        var pending = new WorkSuspension(Guid.NewGuid(), "Review", true, now.AddMinutes(-2), now.AddMinutes(-1));
+        await lifecycle.Save(lease, new WorkRecovery(Generation: 1, State: WorkerState.Suspended, Suspension: pending), null, default);
+        await store.Enqueue(CapacityEntry(name, "busy"));
+        var busy = Assert.Single(await ClaimReady(store, "other", 1, name)).Lease;
+        await using var connection = await this.OpenConnection();
+        await ExpireLease(connection, "expired");
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        try
+        {
+            await WaitForWorkerState(system, lease.WorkerId, WorkerState.Canceled);
+            var audit = Assert.Single(await lifecycle.ApprovalHistory(name, lease.WorkerId, default));
+            Assert.Equal(pending.Id, audit.Request.Id);
+            Assert.Equal("Expired", audit.Decision);
+            Assert.True(await lifecycle.TryReserveExecution(busy, default));
+            Assert.Equal(0, calls);
+        }
+        finally
+        {
+            await system.Stop();
+        }
+    }
+
+    [Fact]
+    public async Task LifecycleInteractionSuspendedWorkflowChildResumesTheSameRun()
+    {
+        if (this.SkipIfUnavailable())
+        {
+            return;
+        }
+
+        const string workflow = "order-flow";
+        var calls = new System.Collections.Concurrent.ConcurrentQueue<WorkerId>();
+        await using var provider = new ServiceCollection()
+            .AddWorkableSqlServerDurableQueue(this.ConnectionString, SchemaName)
+            .AddWorkableSystem("orders", builder =>
+            {
+                builder.RequireAuthorization(false);
+                builder.AddWork(WorkDefinition.Create("order"), (context, _, _) =>
+                {
+                    calls.Enqueue(context.WorkerId);
+                    if (context.Resolution is null)
+                    {
+                        context.Suspend("Which order?");
+                    }
+                    Assert.Equal("order-12", context.Resolution!.Response);
+                    return Task.FromResult(WorkExecutionResult.Success());
+                }, config => config.QueueDurably().EnableSuspensions());
+                builder.AddWorkflow(WorkflowDefinition.Create(workflow, coordination: WorkflowCoordinationConfiguration.Durable),
+                    plan => plan.DispatchWork("choose", WorkDefinition.Create("order")));
+            }).BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        try
+        {
+            var handle = await StartWorkflow(system, workflow);
+            var run = RequiredWorkflowRunId(handle);
+            await TestEventually.Until(() => WorkflowStatus(system, run) == "Blocked", "Suspension must block the parent.");
+            var id = Assert.Single(calls);
+            await WaitForWorkerState(system, id, WorkerState.Suspended);
+            var reviewer = await system.CreateSession(WorkRequestContext.Create(WorkInvocationChannel.InProcess,
+                new WorkActor("operator"), isAuthenticated: true));
+            var resolved = await reviewer.Workers.Execute((await system.Query.Worker(id))!.Version,
+                new WorkerActionRequest(WorkAction.Resolve, "order-12"));
+            Assert.True(resolved.IsAccepted);
+            Assert.Equal("Completed", WorkflowCompletionStatus(await WaitForWorkflowCompletion(handle)));
+            Assert.Equal("Completed", WorkflowStatus(system, run));
+            Assert.Equal(new[] { id, id }, calls.ToArray());
+        }
+        finally
+        {
+            await system.Stop();
+        }
+    }
+
     [Fact]
     public async Task LifecycleHeldWorkerReleasesCapacityAndReacquiresItBeforeResume()
     {

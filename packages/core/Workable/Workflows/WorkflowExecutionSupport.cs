@@ -91,7 +91,7 @@ internal static class WorkflowExecutionSupport
         {
             WorkCompletionStatus.Completed => WorkflowRunStatus.Completed,
             WorkCompletionStatus.Failed => WorkflowRunStatus.Blocked,
-            WorkCompletionStatus.Paused => WorkflowRunStatus.Blocked,
+            WorkCompletionStatus.Paused or WorkCompletionStatus.Suspended => WorkflowRunStatus.Blocked,
             WorkCompletionStatus.Canceled => canceledChildBehavior switch
             {
                 WorkflowCanceledChildBehavior.Continue => WorkflowRunStatus.Completed,

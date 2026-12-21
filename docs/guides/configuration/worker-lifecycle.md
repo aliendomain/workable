@@ -137,11 +137,13 @@ The SQL provider hides expired rows immediately on read. A running durable syste
 | --- | --- |
 | Newly accepted | Use the configured start policy. |
 | Executing or interrupted | Re-enter through the queue. An explicit manual start survives interruption. |
-| Paused or acknowledged pause in progress | Remain paused pending an explicit start. |
-| Waiting or retrying | Preserve the deadline, retry budget and iteration progress. Overdue work becomes eligible immediately. |
+| Paused or acknowledged pause in progress | Finish the pause on recovery. Wait for an explicit start. |
+| Waiting or retrying | Preserve the deadline, retry budget and iteration progress. A previously started manual worker continues without another start. Overdue work is eligible as soon as capacity permits. Disabling recurrence during a restored wait completes the worker without another iteration. |
 | Suspended | Restore the pending request with its ID, revision and deadline. |
 | Failed | Retain for operator action or configured automatic cancellation. |
-| Canceled or completed | Clean up the live queue and checkpoint. |
+| Canceled or completed | Clean up the queue and checkpoint, release admission capacity and apply final-worker retention. |
+
+A running worker keeps its execution slot during `Pausing`, including while its executor runs cleanup. After the executor returns, Workable saves `Paused` and releases the execution slot. With SQL Server persistent concurrency, a new owner can restore a paused or suspended worker even when all execution slots are busy. The owner can process an approval deadline without a slot. Starting execution still requires capacity.
 
 ### Handling uncertain writes
 

@@ -251,8 +251,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
 
             this.acceptWorkerIntoMemory(record);
 
-            shouldScheduleStart = record.State == WorkerState.Queued &&
-                (record.Configuration.Start.Policy != WorkStartPolicy.DoNotStart || record.Recovery.State == WorkerState.Running);
+            shouldScheduleStart = record.State == WorkerState.Queued && record.ShouldStartAutomatically();
             shouldDrainQueuedWorkers = record.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart;
             if (record.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart)
             {

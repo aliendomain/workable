@@ -746,7 +746,8 @@ internal sealed class WorkerOperations :
         {
             var state = action switch
             {
-                WorkAction.Pause => WorkerState.Paused,
+                // Durable pause intent survives a crash, but a live executor still owns its slot.
+                WorkAction.Pause => outcome.Worker!.State,
                 WorkAction.Cancel => WorkerState.Canceled,
                 _ => WorkerState.Running,
             };
@@ -866,13 +867,22 @@ internal sealed class WorkerOperations :
         }
 
         WorkActionOutcome outcome;
+        var stoppedRecurrence = false;
         await record.LifecycleLock.WaitAsync(cancellationToken);
         try
         {
             outcome = record.Reconfigure(changes, worker.Revision, this.persistenceStoreAvailable);
             if (outcome.IsAccepted && record.HasLifecycle)
             {
-                await record.SaveConfiguration();
+                // Restored waits have a deadline task instead of a live recurrence loop.
+                stoppedRecurrence = record.HasRecoveredDelay && record.State == WorkerState.Waiting &&
+                    !record.Configuration.Recurrence.IsEnabled;
+                await record.SaveConfiguration(stoppedRecurrence);
+                if (stoppedRecurrence)
+                {
+                    record.CompleteStoppedRecurrence();
+                    outcome = outcome with { Worker = record.ToSnapshot() };
+                }
             }
         }
         catch (WorkQueueDurabilityLeaseLostException error)
@@ -887,6 +897,11 @@ internal sealed class WorkerOperations :
 
         var storedRequestContext = requestContext.WithoutAuthorization();
         record.RecordReconfigurationHistory(changes, outcome, storedRequestContext);
+        if (stoppedRecurrence)
+        {
+            this.workerEvents.CompletionRecorded(record, WorkCompletionStatus.Completed);
+            await this.FinalizeRecoveredWorker(record);
+        }
         if (outcome.IsAccepted)
         {
             this.concurrency.Synchronize(record);
@@ -1259,6 +1274,10 @@ internal sealed class WorkerOperations :
         try
         {
             completion = await this.executionStrategy.Execute(worker, cancellationToken);
+            if (completion.Status == WorkCompletionStatus.Paused && worker.HasLifecycle)
+            {
+                await worker.FinishPause();
+            }
         }
         catch (WorkQueueDurabilityLeaseLostException error)
         {
@@ -1654,6 +1673,12 @@ internal sealed class WorkerOperations :
         }
     }
 
+    private async Task FinalizeRecoveredWorker(WorkerRecord worker)
+    {
+        await this.HandleWorkerExecutionCompleted(worker, CancellationToken.None);
+        worker.SignalCurrentCompletion();
+    }
+
     private Task OnPersistedWorkerMaterialized(
         WorkerPersistenceMaterializedWorker materialized,
         CancellationToken cancellationToken)
@@ -1661,10 +1686,10 @@ internal sealed class WorkerOperations :
         cancellationToken.ThrowIfCancellationRequested();
 
         var worker = materialized.Worker;
-        if (worker.State == WorkerState.Canceled)
+        if (worker.State is WorkerState.Canceled or WorkerState.Completed)
         {
-            this.persistence.SynchronizeWorkerState(worker);
-            return Task.CompletedTask;
+            this.workerEvents.Restored(worker);
+            return this.FinalizeRecoveredWorker(worker);
         }
 
         if (worker.State is WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Suspended)
