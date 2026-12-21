@@ -1208,7 +1208,7 @@ internal sealed class WorkflowRuntime
             throw;
         }
 
-        var committed = run.CommitFinalCompletion(completion);
+        var committed = run.CommitFinalCompletion(completion, localOnly: true);
         run.TrySetClaimedCompletion(committed);
         return true;
     }

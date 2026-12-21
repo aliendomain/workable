@@ -387,6 +387,8 @@ Stopping the process clears:
 
 Durable workflows persist run state and retained child completion receipts through `IWorkPersistenceStore`. On startup, Workable lists durable workflow runs for the same named system, rehydrates the runs that still have retained lifetime, resumes waiting joins or trailing child-work completion from the persisted step snapshots, and auto-resumes recovered blocked runs when their outstanding failed child workers have already been corrected successfully.
 
+Stopping a host cancels its local workflow handle. A child completion receipt written during shutdown preserves the workflow's recoverable status and outstanding join members. The next host can resume unfinished work. An operator's cancellation remains durable.
+
 Accepted pause and cancel requests on durable workflows are stored on the persisted run snapshot. If a process recycles after the action is accepted but before the execution loop observes it, recovery reapplies the stored control request before workflow execution resumes.
 
 Final workflow runs remain visible while their child workers are still retained. Once the last child worker for that final run is purged, Workable removes the workflow run too. Durable providers keep the persisted workflow row for that same lifetime and delete it when the final run no longer has any retained child workers.

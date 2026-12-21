@@ -26,6 +26,10 @@ The UI unit test harness transpiles TypeScript/TSX quickly for DOM tests, but it
 
 Before creating any commit, sweep the complete diff for documentation impact. Compare changed behavior, public APIs, configuration, routes, permissions, UI labels, and screen locations against the root and app/sample `README.md` files, `docs`, XML documentation, examples, and the active release notes. Search for old terminology and workflows with `rg`, update every stale reference, and report the documentation files checked. A code-only change is not ready to check in when affected documentation still describes the prior behavior.
 
+## Durable Lifecycle Failure Paths
+
+For durable state changes, identify applicable failure windows before commit, after commit but before acknowledgment, during restart or ownership handoff, and when actions or deadlines compete. Use deterministic synchronization or controlled clocks and exercise the real provider when its guarantees matter. Assert observable live and persisted outcomes, including replay, capacity and audit effects where applicable. Report meaningful untested gaps in the PR. Branch coverage alone cannot establish these behaviors.
+
 ## Check-In Coverage Requirement
 
 Non-UI production assemblies must have at least 95% branch coverage before check-in. Enforce the core/API/backend report and the `Workable.SqlServer` extension package independently so one surface cannot hide another surface's gap. New or modified admin UI behavior must also have at least 95% changed-branch coverage; the unrelated legacy UI baseline is not required to reach 95%. Map uncovered branch outcomes back to the production decisions in `git diff`, and add behavior-focused tests for branches that can affect users, security, state, or failure handling. Do not add assertions that merely execute a branch without verifying an outcome, and document any genuinely unreachable defensive branch excluded from the calculation.

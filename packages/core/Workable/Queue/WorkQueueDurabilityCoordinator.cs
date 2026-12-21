@@ -392,6 +392,8 @@ internal sealed class WorkQueueDurabilityCoordinator(
         => ((ICollection<KeyValuePair<WorkerId, AcceptedWorkerWaiter>>)this.acceptedWorkerWaiters)
             .Remove(new KeyValuePair<WorkerId, AcceptedWorkerWaiter>(workerId, waiter));
 
+    internal bool HasLease(WorkerId workerId) => this.leases.ContainsKey(workerId);
+
     public void TrackLease(WorkerId workerId, WorkQueueDurabilityLease lease)
         => this.leases[workerId] = lease;
 

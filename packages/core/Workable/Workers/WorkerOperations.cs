@@ -1593,7 +1593,9 @@ internal sealed class WorkerOperations :
             return false;
         }
 
-        return this.workflowChildRetentionGuard(snapshot);
+        // If the last child disappears before durable cleanup, the parent can observe
+        // a queue row that vanishes after its last purge notification.
+        return this.workflowChildRetentionGuard(snapshot) || this.persistence.HasLease(worker.Id);
     }
 
     private bool ShouldRetryWorkflowChildFinalization(WorkerRecord worker)

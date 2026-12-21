@@ -269,6 +269,8 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             shouldDrainQueuedWorkers);
     }
 
+    public bool HasLease(WorkerId workerId) => this.durability.HasLease(workerId);
+
     public void HandleLostLeases(WorkQueueDurabilityLeaseLostException error)
         => this.durability.HandleLostLeases(error.Leases);
 

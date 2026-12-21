@@ -14,10 +14,15 @@ internal sealed class WorkflowRunState
     private int completionClaimed;
     private IReadOnlyList<WorkMessage> messages = [];
     private WorkflowRunStatus status;
+    private RecoveryState? beforeLocalCancellation;
+
     private WorkflowAction? pendingControlAction;
     private WorkRequestContext? pendingControlRequestContext;
     private DateTimeOffset? startedAt;
     private DateTimeOffset? completedAt;
+
+    private sealed record RecoveryState(WorkflowRunStatus Status, DateTimeOffset? CompletedAt,
+        IReadOnlyList<WorkMessage> Messages, WorkflowAction? Action, WorkRequestContext? RequestContext);
 
     private WorkflowRunState(
         WorkflowRunId id,
@@ -637,7 +642,7 @@ internal sealed class WorkflowRunState
         }
     }
 
-    public WorkflowRunCompletion CommitFinalCompletion(WorkflowRunCompletion finalCompletion)
+    public WorkflowRunCompletion CommitFinalCompletion(WorkflowRunCompletion finalCompletion, bool localOnly = false)
     {
         ArgumentNullException.ThrowIfNull(finalCompletion);
         if (!finalCompletion.IsFinal)
@@ -650,6 +655,13 @@ internal sealed class WorkflowRunState
             if (IsFinalStatus(this.status))
             {
                 return this.CurrentCompletionLocked();
+            }
+
+            // Shutdown cancels the local handle. A queued receipt may still serialize this run afterwards.
+            if (localOnly && finalCompletion.Status == WorkflowRunStatus.Canceled)
+            {
+                this.beforeLocalCancellation = new(this.status, this.completedAt, this.messages,
+                    this.pendingControlAction, this.pendingControlRequestContext);
             }
 
             this.status = finalCompletion.Status;
@@ -795,6 +807,12 @@ internal sealed class WorkflowRunState
     {
         lock (this.sync)
         {
+            if (this.beforeLocalCancellation is { } prior)
+            {
+                return this.ToPersistenceRecordLocked(workSystemName, prior.Status, prior.CompletedAt,
+                    prior.Messages, prior.Action, prior.RequestContext);
+            }
+
             return this.ToPersistenceRecordLocked(
                 workSystemName,
                 this.status,
