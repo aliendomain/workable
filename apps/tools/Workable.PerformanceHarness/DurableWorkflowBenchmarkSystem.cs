@@ -121,6 +121,38 @@ internal sealed class DurableWorkflowBenchmarkSystem : IAsyncDisposable
             schemaName);
     }
 
+    public async Task StopAfterChildReceipt(Guid runId, IReadOnlyList<WorkerId> children)
+    {
+        var store = this.provider.GetRequiredService<IWorkPersistenceStore>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        while (!await ReadyForRestart())
+        {
+            await Task.Delay(10, timeout.Token);
+        }
+
+        await this.System.Stop(this.requestContext, timeout.Token);
+        if (!await ReadyForRestart())
+        {
+            throw new InvalidOperationException("Shutdown changed the durable run, receipt or outstanding worker set.");
+        }
+
+        async Task<bool> ReadyForRestart()
+        {
+            await foreach (var run in store.ListWorkflowRuns(new(SystemName), timeout.Token))
+            {
+                if (run.RunId.Value == runId)
+                {
+                    return run.Status == WorkflowRunStatus.Running
+                        && run.ChildReceipts is [{ State: WorkerState.Completed } receipt]
+                        && receipt.WorkerId == children[0]
+                        && (await store.DurableWorkersExist(children, timeout.Token)).SetEquals(children.Skip(1));
+                }
+            }
+
+            return false;
+        }
+    }
+
     public static async Task<WorkflowRunStatus> WaitForFinalStatus(
         IWorkSystem system,
         Guid runId,

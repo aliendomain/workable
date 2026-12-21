@@ -153,7 +153,7 @@ Current benchmark groups:
 - `BaselineWorkflowParallelJoinBenchmarks` measures parallel branch fan-out and join bookkeeping across branch counts and reports per-workflow cost from batched invocations.
 - `BaselineWorkflowChildControlBenchmarks` measures pause propagation across 32,768 authoritative workflow children, waiting for read-model quiescence before and after the measured operation so background publication cannot race the result.
 - `BaselineDurableWorkflowRecoveryBenchmarks` measures startup recovery for interrupted durable workflow runs.
-- `BaselineDurableChildReconnectBenchmarks` measures partial durable workflow recovery where only unfinished child branches should resume.
+- `BaselineDurableChildReconnectBenchmarks` measures startup with a persisted child receipt and verifies the identity and execution count of each recovered branch.
 - `BaselineHttpApiBenchmarks` measures end-to-end HTTP queue, worker action, and workflow control requests.
 - `BaselineHttpQueryBenchmarks` measures HTTP worker detail and worker-summary query routes over seeded data.
 - `BaselineMcpBenchmarks` measures MCP workflow and worker control tool routing.
@@ -178,6 +178,28 @@ Current benchmark groups:
 - `BaselineIterationStatusSystemRetentionBenchmarks` measures steady-state publication at the full system replay limit across 4,096 to 65,536 iteration buffers.
 - `BaselineIterationStatusReplayBenchmarks` measures completed-stream replay for short resume windows and the full default buffer.
 - `StressMillionWorkerQueryBenchmarks` measures broad and indexed first-page queries over 1,000,000 queued workers. This benchmark is intentionally excluded from the default filter.
+
+### Durable worker costs and restart
+
+Use a disposable SQL database. The fixture resets the queue and workflow tables, and the approval case writes synthetic decision history subject to normal retention. The transition group is opt-in. Run it with the reconnect group from the repository root.
+
+```powershell
+dotnet run --project apps\tools\Workable.PerformanceHarness --configuration Release -- --benchmarks --filter '*DurableWorkerTransitionBenchmarks*' '*DurableChildReconnectBenchmarks*'
+```
+
+Each transition iteration warms one worker outside the measurement and then queues **16 workers serially**. BenchmarkDotNet reports elapsed time and allocations per completed worker. The harness checks successful completion, worker identity and attempt count. Use the existing durable soak and lifecycle scenarios for concurrent throughput.
+
+| Case | Measured work |
+| --- | --- |
+| `Complete` | A single successful execution through the SQL queue |
+| `RetryOnce` | One transient failure, a configured 1 ms delay with zero jitter and one successful retry. The elapsed time includes timer scheduling. |
+| `StartAndComplete` | Queue with automatic start disabled, wait for the worker to become queryable, start at the observed revision and wait for completion. The fixture waits 10 ms between unsuccessful queries. |
+| `SaveCheckpoints` | 32 sequential integer checkpoint writes and one read of the latest value per worker. Setup also verifies the last value and generation in SQL before the warm-up worker finishes. |
+| `ApproveAndReadHistory` | Hold before execution, approve as a distinct authenticated reviewer, read exactly one matching decision and complete. The fixture uses in-process sessions with authorization disabled and measures neither external identity resolution nor human wait time. |
+
+For cross-version comparisons, keep the measured methods, warm-up and assertions identical. Treat unavailable operations as N/A. Comparing a checkpointed or approved worker with `Complete` on the same revision estimates the extra cost of that workload. It does not isolate one SQL write.
+
+The reconnect case starts either two or eight parallel children. Setup waits for a running workflow with a saved completion receipt for branch zero and durable rows for exactly the remaining children. It rechecks those conditions after shutdown and expires leases before timing. The measurement includes host startup and waits for workflow execution to finish without the status polling interval. The run must complete with zero replays of the finished child and one execution of each outstanding child under its original worker ID. These counts describe this controlled handoff. Delivery remains at least once. Compare only runs with the same setup and completion barrier.
 
 ### Scheduling baseline
 

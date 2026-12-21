@@ -12,8 +12,7 @@ public class BaselineDurableChildReconnectBenchmarks
 {
     private Guid runId;
     private DurableWorkflowBenchmarkSystem? recovered;
-    private string connectionString = string.Empty;
-    private string schemaName = string.Empty;
+    private WorkerId[] children = [];
 
     public IEnumerable<int> BranchCounts => BenchmarkScales.RecoveryBranchCounts;
 
@@ -21,83 +20,78 @@ public class BaselineDurableChildReconnectBenchmarks
     public int BranchCount { get; set; }
 
     [IterationSetup]
-    public void IterationSetup()
+    public void IterationSetup() => this.PrepareReconnect().GetAwaiter().GetResult();
+
+    private async Task PrepareReconnect()
     {
-        var childCount = Math.Max(1, this.BranchCount);
-        var expectedBlockedChildren = Math.Max(0, childCount - 1);
-        var blockedBranches = 0;
-        var allBlockedChildrenStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        DurableWorkflowBenchmarkSystem? first = null;
-        try
-        {
-            first = DurableWorkflowBenchmarkSystem.Create(
-                this.BranchCount,
-                childExecutorFactory: index =>
+        this.children = new WorkerId[this.BranchCount];
+        var started = new int[this.BranchCount];
+        var remaining = this.BranchCount;
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = await DurableWorkflowBenchmarkSystem.Create(
+            this.BranchCount,
+            childExecutorFactory: index => async (context, _, cancellationToken) =>
+            {
+                if (Interlocked.Increment(ref started[index]) == 1)
                 {
-                    if (index == 0)
+                    this.children[index] = context.WorkerId;
+                    if (Interlocked.Decrement(ref remaining) == 0)
                     {
-                        return (_, _, _) => Task.FromResult(WorkExecutionResult.Success());
+                        ready.TrySetResult();
                     }
+                }
 
-                    return async (_, _, cancellationToken) =>
-                    {
-                        if (Interlocked.Increment(ref blockedBranches) == expectedBlockedChildren)
-                        {
-                            allBlockedChildrenStarted.TrySetResult();
-                        }
+                if (index != 0)
+                {
+                    await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                }
 
-                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
-                        return WorkExecutionResult.Success();
-                    };
-                }).GetAwaiter().GetResult();
-            this.connectionString = first.ConnectionString;
-            this.schemaName = first.DurabilitySchemaName;
+                return WorkExecutionResult.Success();
+            });
 
-            this.runId = WorkflowBenchmarkReflection.Start(
+        await using (first)
+        {
+            this.runId = await WorkflowBenchmarkReflection.Start(
                 first.System,
                 "perf.workflow.durable.parallel",
-                BenchmarkRequestContexts.CreateAnonymous("Prepare durable child reconnect benchmark.")).GetAwaiter().GetResult();
-            if (expectedBlockedChildren > 0)
-            {
-                DurableWorkflowBenchmarkSystem.WaitForSignal(
-                    allBlockedChildrenStarted.Task,
-                    $"{expectedBlockedChildren.ToString(System.Globalization.CultureInfo.InvariantCulture)} blocked durable workflow children to start").GetAwaiter().GetResult();
-            }
-
-            DurableWorkflowBenchmarkSystem.WaitForDurableState(
-                first.ConnectionString,
-                first.DurabilitySchemaName,
-                counts => counts.WorkflowRuns >= 1 && counts.WorkEntries >= expectedBlockedChildren).GetAwaiter().GetResult();
+                BenchmarkRequestContexts.CreateAnonymous("Prepare durable child reconnect benchmark."));
+            await DurableWorkflowBenchmarkSystem.WaitForSignal(ready.Task, "all durable children to start");
+            await first.StopAfterChildReceipt(this.runId, this.children);
         }
-        finally
+
+        if (started.Any(count => count != 1) || this.children.Distinct().Count() != this.BranchCount)
         {
-            first?.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            throw new InvalidOperationException("Expected one distinct worker per branch before restart.");
         }
 
-        DurableWorkflowBenchmarkSystem.ExpireDurableWorkerLeases(
-            this.connectionString,
-            this.schemaName).GetAwaiter().GetResult();
+        await DurableWorkflowBenchmarkSystem.ExpireDurableWorkerLeases(first.ConnectionString, first.DurabilitySchemaName);
     }
 
     [Benchmark]
-    public async Task<int> ResumeOnlyIncompleteParallelBranchesOnStartup()
+    public async Task ResumeOnlyIncompleteParallelBranchesOnStartup()
     {
-        var resumedChildren = 0;
+        var resumed = new int[this.BranchCount];
         this.recovered = await DurableWorkflowBenchmarkSystem.Create(
             this.BranchCount,
-            childExecutorFactory: _ => (_, _, _) =>
+            childExecutorFactory: index => (context, _, _) =>
             {
-                Interlocked.Increment(ref resumedChildren);
+                if (this.children[index] != context.WorkerId)
+                {
+                    throw new InvalidOperationException($"Branch {index} changed worker identity.");
+                }
+
+                Interlocked.Increment(ref resumed[index]);
                 return Task.FromResult(WorkExecutionResult.Success());
             },
             resetStore: false);
-        var status = await DurableWorkflowBenchmarkSystem.WaitForFinalStatus(this.recovered.System, this.runId);
-        if (status != WorkflowRunStatus.Completed)
+        var runtime = ((InMemoryWorkSystem)this.recovered.System).WorkflowRuntime;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        await runtime.WaitForExecutions(timeout.Token);
+        var status = runtime.Get(new WorkflowRunId(this.runId))?.Status;
+        if (status != WorkflowRunStatus.Completed || resumed[0] != 0 || resumed.Skip(1).Any(count => count != 1))
         {
-            throw new InvalidOperationException($"Expected recovered workflow to complete, but it settled as '{status}'.");
+            throw new InvalidOperationException($"Recovered status '{status}', executions by branch [{string.Join(", ", resumed)}].");
         }
-
-        return resumedChildren;
     }
 
     [IterationCleanup]

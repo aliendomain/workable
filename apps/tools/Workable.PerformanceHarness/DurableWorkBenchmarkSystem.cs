@@ -52,7 +52,8 @@ internal sealed class DurableWorkBenchmarkSystem : IAsyncDisposable
         TimeSpan? enqueueBatchWindow = null,
         int? claimBatchSize = null,
         int recentClaimSampleCapacity = 0,
-        Func<IWorkExecutionContext, WorkInput?, CancellationToken, Task<WorkExecutionResult>>? executor = null)
+        Func<IWorkExecutionContext, WorkInput?, CancellationToken, Task<WorkExecutionResult>>? executor = null,
+        Action<IWorkConfigurationBuilder>? configureFastWork = null)
     {
         var connectionString = durabilityConnectionString;
         if (string.IsNullOrWhiteSpace(connectionString))
@@ -89,7 +90,11 @@ internal sealed class DurableWorkBenchmarkSystem : IAsyncDisposable
             builder.AddWork(
                 WorkDefinition.Create("perf.durable.fast", category: "Perf:Durable"),
                 executor,
-                configuration => configuration.QueueDurably());
+                configuration =>
+                {
+                    configuration.QueueDurably();
+                    configureFastWork?.Invoke(configuration);
+                });
             builder.AddWork(
                 WorkDefinition.Create("perf.idempotent.persistent", category: "Perf:Durable"),
                 executor,
