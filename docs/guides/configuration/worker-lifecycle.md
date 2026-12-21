@@ -126,10 +126,11 @@ services.AddWorkableSqlServerDurableQueue(new WorkableSqlServerQueueDurabilityOp
 - Use `WorkApprovalRetention.For(duration)` for a positive duration up to 365,000 days or `WorkApprovalRetention.Forever` for indefinite retention. The deciding host stamps `RetainUntil` on each record. Configure all hosts consistently. Changes apply only to future decisions.
 - Without a projection the record includes the original work data, actor profiles and decision text. A synchronous `Project` receives a detached `WorkApprovalDetails`. The input string contains the serialized work input including business keys. Filter it independently of `Subject`. Request details may repeat the request justification. Treat all five fields as potentially sensitive.
 - Set `Project = _ => null` to keep just the audit facts. Omitted details display as `[omitted]`. A configured projection retains trusted actor IDs and strips names and email addresses. Worker, definition and request identifiers, policy, timestamps and decision remain authoritative.
-- If the callback throws, the decision commits with the same minimal record and `ProjectionFailed = true`. Workable discards the exception text and never retries with raw data. A failed database write still rolls back both the history insert and the worker change. Use a fast, deterministic callback with no external effects.
+- If the callback throws a noncritical exception, the decision commits with the same minimal record and `ProjectionFailed = true`. Workable discards the exception text and never retries with raw data. A failed database write still rolls back both the history insert and the worker change. Use a fast, deterministic callback with no external effects.
+- A critical runtime error such as `BadImageFormatException` stops the decision before persistence. The request remains pending. Correct the host failure and refresh the request before trying again.
 - The projection affects only approval history. Protect runnable input, checkpoints, resolution responses, worker snapshots, event logs and database backups separately. Expiry cannot remove copies already exported to other systems.
 
-The SQL provider hides expired rows immediately on read. A running durable system sweeps its own expired rows at startup and every minute in batches of 500. Physical deletion can lag while the host is offline or the store is unavailable. Pending requests and active recovery records remain untouched. Pre-existing decisions upgraded from schema 5 have a null deadline and remain indefinitely. Review their contents and retention separately.
+The SQL provider hides expired rows immediately on read. A running durable system sweeps its own expired rows at startup and every minute in batches of 500. Physical deletion can lag while the host is offline or the store is unavailable. Provider timeouts and other noncritical cleanup failures produce a warning and the next sweep runs after one minute. Pending requests and active recovery records remain untouched. Pre-existing decisions upgraded from schema 5 have a null deadline and remain indefinitely. Review their contents and retention separately.
 
 ## Restart behavior and storage
 
@@ -157,7 +158,7 @@ After a storage error, Workable reads the current generation and write ID under 
 | Explicit approval, rejection, resolution or withdrawal | Return the failure. Refresh the worker before resubmitting so the server checks permissions, revision and the applicable deadline again. |
 | Start, pause, push, other cancellation or reconfiguration | Finish saving the accepted local change before releasing the worker's lifecycle lock. |
 
-Recovery waits start at 100 ms and double up to 5 seconds. During a persistent outage the worker can retain its execution slot and control requests for that worker can wait. Shutdown cancels recovery waits. After an interruption, execution can replay from the last durable boundary. Keep downstream effects idempotent.
+Recovery waits start at 100 ms and double up to 5 seconds. During a persistent outage the worker can retain its execution slot and control requests for that worker can wait. Shutdown cancels recovery waits. Enable debug logging for `Workable.WorkerExecution` to see which worker had a dispatch retry or deadline canceled during shutdown. After an interruption, execution can replay from the last durable boundary. Keep downstream effects idempotent.
 
 ### Storage and diagnostics
 

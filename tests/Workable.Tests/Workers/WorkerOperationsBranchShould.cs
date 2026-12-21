@@ -67,7 +67,7 @@ public sealed class WorkerOperationsBranchShould
     }
 
     [Fact]
-    public void ClassifyEveryCriticalRetentionFailure()
+    public void ClassifyCriticalWorkerLifecycleFailures()
     {
         var critical = new Exception[]
         {
@@ -82,8 +82,8 @@ public sealed class WorkerOperationsBranchShould
         };
 
         Assert.All(critical, exception =>
-            Assert.False(InvokeStatic<bool>("IsNonCriticalRetentionFailure", exception)));
-        Assert.True(InvokeStatic<bool>("IsNonCriticalRetentionFailure", new InvalidOperationException()));
+            Assert.False(WorkerLifecycleExceptions.IsNonCritical(exception)));
+        Assert.True(WorkerLifecycleExceptions.IsNonCritical(new InvalidOperationException()));
     }
 
     [Fact]

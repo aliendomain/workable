@@ -1218,7 +1218,7 @@ internal sealed class WorkerOperations :
             {
                 this.InterruptWorker(worker, WorkInterruptionReason.LeaseLost);
             }
-            catch (Exception error) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception error) when (!cancellationToken.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
             {
                 this.logger.LogError(error, "Unable to reserve capacity for {WorkerId}", worker.Id);
                 _ = this.RetryDispatch(worker, cancellationToken);
@@ -1243,6 +1243,7 @@ internal sealed class WorkerOperations :
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            this.logger.LogDebug("Canceled dispatch retry for worker {WorkerId} during shutdown.", worker.Id);
         }
     }
 
@@ -1466,7 +1467,7 @@ internal sealed class WorkerOperations :
                     this.SynchronizeFailedWorkerAutoCancel(worker);
                     this.ScheduleConcurrencyDrain(worker.Work.Definition.Id);
                 }
-                catch (Exception exception) when (IsNonCriticalRetentionFailure(exception))
+                catch (Exception exception) when (WorkerLifecycleExceptions.IsNonCritical(exception))
                 {
                     this.logger.LogWarning(
                         exception,
@@ -1635,17 +1636,6 @@ internal sealed class WorkerOperations :
         WorkerId workerId)
         => workerIdSet?.Contains(workerId) ?? workerIds.Contains(workerId);
 
-    private static bool IsNonCriticalRetentionFailure(Exception exception)
-        => exception is not (
-            OutOfMemoryException or
-            StackOverflowException or
-            AccessViolationException or
-            AppDomainUnloadedException or
-            BadImageFormatException or
-            CannotUnloadAppDomainException or
-            ThreadAbortException or
-            InvalidProgramException);
-
     private IReadOnlyList<WorkerSnapshot> GetSubjectWorkersLocked(WorkSubjectId subjectId)
         => this.persistence.GetSubjectWorkers(subjectId);
 
@@ -1789,12 +1779,13 @@ internal sealed class WorkerOperations :
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
+            this.logger.LogDebug("Canceled deadline for worker {WorkerId} during shutdown.", worker.Id);
         }
         catch (WorkQueueDurabilityLeaseLostException error)
         {
             this.persistence.HandleLostLeases(error);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (WorkerLifecycleExceptions.IsNonCritical(ex))
         {
             this.logger.LogError(ex, "Unable to resume or expire worker {WorkerId}", worker.Id);
         }

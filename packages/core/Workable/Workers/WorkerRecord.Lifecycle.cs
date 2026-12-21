@@ -217,8 +217,8 @@ internal sealed partial class WorkerRecord
             }
         }
 
-        static bool CanReconcile(Exception exception) => exception is not
-            (WorkQueueDurabilityLeaseLostException or OutOfMemoryException or StackOverflowException or AccessViolationException);
+        static bool CanReconcile(Exception exception)
+            => exception is not WorkQueueDurabilityLeaseLostException && WorkerLifecycleExceptions.IsNonCritical(exception);
     }
 
     internal async Task PersistProgress(WorkerState state, int retry, int failures, CancellationToken token, DateTimeOffset? due = null)
@@ -353,7 +353,7 @@ internal sealed partial class WorkerRecord
             {
                 payload = project(payload);
             }
-            catch (Exception)
+            catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
             {
                 // Exceptions can contain private data. Preserve the decision without the payload or error text.
                 payload = null;

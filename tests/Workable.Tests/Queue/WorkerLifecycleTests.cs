@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Workable.Tests;
 
@@ -696,6 +697,106 @@ public sealed partial class DurableQueueTests
         }
 
         await system.Stop();
+    }
+
+    [Fact]
+    public async Task LifecycleCriticalProjectionFailureLeavesTheRequestUndecided()
+    {
+        var store = new InMemoryDurableQueueStore();
+        var fail = true;
+        await using var provider = new ServiceCollection()
+            .AddSingleton<IWorkPersistenceStore>(store)
+            .AddSingleton(new WorkQueueDurabilityRuntimeOptions
+            {
+                ApprovalHistory = new()
+                {
+                    Project = _ => fail ? throw new BadImageFormatException("Broken projection") : null,
+                },
+            })
+            .AddWorkableSystem(builder => builder.AddWork(WorkDefinition.Create("orders"),
+                (_, _, _) => throw new InvalidOperationException(), config => config.QueueDurably().RequireApproval()))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var maker = await system.CreateSession(Identity("maker"));
+        var reviewer = await system.CreateSession(Identity("reviewer"));
+        var handle = await maker.Queue.Enqueue("orders", WorkInput.Empty);
+        var pending = (await WaitForCompletion(handle, TimeSpan.FromSeconds(5))).Worker!;
+        var reject = new WorkerActionRequest(WorkAction.Reject, "private");
+        var saved = store.Recovery[pending.Id];
+        await Assert.ThrowsAsync<BadImageFormatException>(() => reviewer.Workers.Execute(pending.Version, reject));
+        Assert.Empty(store.Decisions);
+        Assert.Equal(saved, store.Recovery[pending.Id]);
+        await system.WaitForWorkerState(pending.Id, WorkerState.Suspended);
+
+        fail = false;
+        Assert.True((await reviewer.Workers.Execute(pending.Version, reject)).IsAccepted);
+        Assert.Equal(saved.Suspension!.Id, Assert.Single(store.Decisions).Request.Id);
+        await system.Stop();
+    }
+
+    [Fact]
+    public async Task LifecycleCleanupReportsProviderTimeoutAndLeavesWorkAvailable()
+    {
+        var timeout = new TimeoutException("Slow provider");
+        var store = new InMemoryDurableQueueStore { OnApprovalCleanup = () => throw timeout };
+        var logger = new TestLogger();
+        await using var provider = new ServiceCollection()
+            .AddLogging(logging => logging.AddProvider(logger))
+            .AddSingleton<IWorkPersistenceStore>(store)
+            .AddWorkableSystem(builder => builder.AddWork(WorkDefinition.Create("orders"),
+                (_, _, _) => Task.FromResult(WorkExecutionResult.Success()), config => config.QueueDurably()))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        await TestEventually.Until(() => logger.Entries.Any(entry => entry.Level == LogLevel.Warning &&
+            entry.Exception == timeout && entry.Message.Contains("Approval history cleanup failed")),
+            "The provider timeout should be visible to the host.");
+        var handle = await system.Queue.Enqueue("orders", WorkInput.Empty);
+        Assert.Equal(WorkCompletionStatus.Completed, (await WaitForCompletion(handle, TimeSpan.FromSeconds(5))).Status);
+        await system.Stop();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LifecycleShutdownCancelsPendingWorkWithWorkerDiagnostics(bool waitingForCapacity)
+    {
+        var store = new InMemoryDurableQueueStore { CapacityAvailable = false };
+        var logger = new TestLogger();
+        var calls = 0;
+        await using var provider = new ServiceCollection()
+            .AddLogging(logging => logging.SetMinimumLevel(LogLevel.Debug).AddProvider(logger))
+            .AddSingleton<IWorkPersistenceStore>(store)
+            .AddWorkableSystem(builder => builder.AddWork(WorkDefinition.Create("orders"), (_, _, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(WorkExecutionResult.Success());
+            }, config => config.QueueDurably(TimeSpan.FromMinutes(1)).RequireApproval(TimeSpan.FromHours(1))
+                .LimitConcurrency(1, blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                    limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart)))
+            .BuildServiceProvider();
+        var system = provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        var maker = await system.CreateSession(Identity("maker"));
+        var handle = await maker.Queue.Enqueue("orders", WorkInput.Empty);
+        var pending = (await WaitForCompletion(handle, TimeSpan.FromSeconds(5))).Worker!;
+        if (waitingForCapacity)
+        {
+            var reviewer = await system.CreateSession(Identity("reviewer"));
+            Assert.True((await reviewer.Workers.Execute(pending.Version,
+                new WorkerActionRequest(WorkAction.Approve, "private"))).IsAccepted);
+            await store.ReservationDenied.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        }
+
+        await system.Stop();
+        var operation = waitingForCapacity ? "dispatch retry" : "deadline";
+        await TestEventually.Until(() => logger.Entries.Any(entry => entry.Level == LogLevel.Debug &&
+            entry.Message.Contains(operation) && entry.Message.Contains(pending.Id.ToString()) &&
+            !entry.Message.Contains("private")), "Shutdown must identify which pending operation was canceled.");
+        Assert.Equal(0, calls);
+        Assert.Equal(waitingForCapacity ? 1 : 0, store.Decisions.Count);
+        Assert.Equal(waitingForCapacity ? WorkerState.Queued : WorkerState.Suspended, store.Recovery[pending.Id].State);
     }
 
     [Theory]

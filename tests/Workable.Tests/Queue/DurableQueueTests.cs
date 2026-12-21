@@ -1686,8 +1686,11 @@ public sealed partial class DurableQueueTests
             => Task.FromResult<IReadOnlyList<WorkApprovalRecord>>(this.Decisions.Where(item => item.WorkerId == id &&
                 (item.RetainUntil is null || item.RetainUntil > DateTimeOffset.UtcNow)).ToArray());
 
+        internal Action? OnApprovalCleanup { get; init; }
+
         public Task<int> DeleteExpiredApprovals(string? name, CancellationToken token)
         {
+            this.OnApprovalCleanup?.Invoke();
             lock (this.sync)
             {
                 return Task.FromResult(this.Decisions.RemoveAll(item => item.RetainUntil <= DateTimeOffset.UtcNow));
@@ -2162,9 +2165,13 @@ public sealed partial class DurableQueueTests
             => Task.CompletedTask;
     }
 
-    private sealed class TestLogger : ILogger
+    private sealed class TestLogger : ILogger, ILoggerProvider
     {
-        public List<TestLogEntry> Entries { get; } = [];
+        public System.Collections.Concurrent.ConcurrentQueue<TestLogEntry> Entries { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public void Dispose() { }
 
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull
             => null;
@@ -2178,7 +2185,7 @@ public sealed partial class DurableQueueTests
             TState state,
             Exception? exception,
             Func<TState, Exception?, string> formatter)
-            => this.Entries.Add(new TestLogEntry(logLevel, formatter(state, exception), exception));
+            => this.Entries.Enqueue(new TestLogEntry(logLevel, formatter(state, exception), exception));
     }
 
     private sealed record TestLogEntry(LogLevel Level, string Message, Exception? Exception);

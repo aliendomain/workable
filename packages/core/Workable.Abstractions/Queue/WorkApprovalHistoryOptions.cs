@@ -6,7 +6,7 @@ public sealed record WorkApprovalHistoryOptions
     /// <summary>Duration measured from the decision, independent of worker retention.</summary>
     public WorkApprovalRetention Retention { get; init; } = WorkApprovalRetention.For(TimeSpan.FromDays(1));
 
-    /// <summary>Projects only the audit copy. Returning null omits the payload. A failure also omits it.</summary>
+    /// <summary>Projects only the audit copy. Returning null omits the payload. A noncritical exception omits it and sets ProjectionFailed. Critical runtime errors prevent the decision from committing.</summary>
     public Func<WorkApprovalDetails, WorkApprovalDetails?>? Project { get; init; }
 }
 

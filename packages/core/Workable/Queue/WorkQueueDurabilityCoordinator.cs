@@ -472,7 +472,8 @@ internal sealed class WorkQueueDurabilityCoordinator(
             {
                 return;
             }
-            catch (Exception error)
+            // Providers can report timeouts and database errors directly, including during startup.
+            catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
             {
                 this.effectiveLogger.LogWarning(error, "Approval history cleanup failed for {WorkSystemName}. Retrying in one minute.", workSystemName);
             }
