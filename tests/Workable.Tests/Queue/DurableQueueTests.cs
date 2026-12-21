@@ -693,6 +693,117 @@ public sealed partial class DurableQueueTests
         await system.Stop();
     }
 
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    public async Task OnlyVerifiedExhaustionAvoidsAnEmptyProbe(bool verified, int expectedCalls)
+    {
+        var store = new InMemoryDurableQueueStore { ReportDrained = verified };
+        var definition = WorkDefinition.Create("drain-proof");
+        var worker = WorkerId.New();
+        await store.Enqueue(CreateDurableRequest(definition, worker));
+        var accepted = new List<WorkerId>();
+        var coordinator = CreateCoordinator(store, (entry, _) =>
+        {
+            accepted.Add(entry.Lease.WorkerId);
+            return Task.CompletedTask;
+        });
+
+        await coordinator.InitializeAndDrain([definition], CancellationToken.None);
+
+        Assert.Equal(worker, Assert.Single(accepted));
+        Assert.Equal(expectedCalls, store.ClaimReadyAttempts);
+    }
+
+    [Theory]
+    [InlineData("accepted", false)]
+    [InlineData("other-worker", true)]
+    [InlineData("unattributed", true)]
+    [InlineData("overflow", true)]
+    public async Task ReaderKeepsUnaccountedNotifications(string reason, bool expectWake)
+    {
+        var signal = new DurableReaderSignal();
+        var id = WorkerId.New();
+        var entry = new WorkQueueDurabilityEntry(
+            new WorkQueueDurabilityLease(id, "owner", "lease"), "test", WorkInput.Empty,
+            WorkerOptions.Default, WorkConfiguration.Default,
+            WorkRequestContext.Create(WorkInvocationChannel.InProcess), DateTimeOffset.UtcNow);
+        var batch = new List<WorkQueueDurabilityEntry> { entry };
+
+        signal.Notify(id);
+        signal.Notify(id);
+        if (reason == "other-worker")
+        {
+            signal.Notify(WorkerId.New());
+        }
+        else if (reason == "unattributed")
+        {
+            signal.Notify(null);
+            signal.Notify(id);
+        }
+        else if (reason == "overflow")
+        {
+            for (var index = 0; index < 1024; index++)
+            {
+                var lease = entry.Lease with { WorkerId = WorkerId.New() };
+                signal.Notify(lease.WorkerId);
+                batch.Add(entry with { Lease = lease });
+            }
+        }
+
+        signal.Acknowledge(batch);
+        Assert.Equal(expectWake, await signal.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.Equal(1, signal.Count);
+        signal.BeginClaim();
+        signal.Notify(id);
+        Assert.True(await signal.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        Assert.Equal(2, signal.Count);
+    }
+
+    [Fact]
+    public async Task NotificationDuringAcceptanceSurvivesADrainedClaim()
+    {
+        using var lifetime = new CancellationTokenSource();
+        var store = new InMemoryDurableQueueStore { ReportDrained = true };
+        var definition = WorkDefinition.Create("notify-during-drain");
+        var first = WorkerId.New();
+        var second = WorkerId.New();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var next = new TaskCompletionSource<WorkerId>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var coordinator = CreateCoordinator(store, async (entry, token) =>
+        {
+            if (entry.Lease.WorkerId == first)
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(token);
+            }
+            else
+            {
+                next.SetResult(entry.Lease.WorkerId);
+            }
+        }, lifetime.Token, pollInterval: TimeSpan.FromMinutes(5));
+
+        coordinator.StartBackgroundTasks();
+        try
+        {
+            await store.Enqueue(CreateDurableRequest(definition, first));
+            coordinator.SignalReader();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await store.Enqueue(CreateDurableRequest(definition, second));
+            coordinator.SignalReader();
+            coordinator.SignalReader();
+            release.SetResult();
+            Assert.Equal(second, await next.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(2, store.ClaimReadyAttempts);
+        }
+        finally
+        {
+            await lifetime.CancelAsync();
+            await coordinator.StopBackgroundTasks(CancellationToken.None);
+        }
+    }
+
     [Fact]
     public void RepeatedDurableReaderNotificationsAreCoalesced()
     {
@@ -1474,7 +1585,8 @@ public sealed partial class DurableQueueTests
         CancellationToken lifetimeToken = default,
         Action<WorkerId>? leaseLost = null,
         ILogger? logger = null,
-        TimeSpan? leaseDuration = null)
+        TimeSpan? leaseDuration = null,
+        TimeSpan? pollInterval = null)
         => new(
             store,
             WorkSystemId.New(),
@@ -1485,7 +1597,7 @@ public sealed partial class DurableQueueTests
             acceptPersistedEntry,
             leaseLost ?? (_ => { }),
             logger,
-            readerPollInterval: TimeSpan.FromMilliseconds(10),
+            readerPollInterval: pollInterval ?? TimeSpan.FromMilliseconds(10),
             leaseRenewalInterval: TimeSpan.FromMilliseconds(10),
             retryDelay: TimeSpan.FromMilliseconds(10),
             leaseDuration: leaseDuration ?? TimeSpan.FromSeconds(1),
@@ -1592,6 +1704,8 @@ public sealed partial class DurableQueueTests
         public int InitializeFailuresRemaining { get; set; }
 
         public int InitializeAttempts { get; private set; }
+
+        public bool ReportDrained { get; init; }
 
         public int ClaimReadyFailuresRemaining { get; set; }
 
@@ -1755,6 +1869,7 @@ public sealed partial class DurableQueueTests
                     entry.CreatedAt)
                 {
                     WorkflowProvenance = entry.WorkflowProvenance,
+                    ReadyQueueDrained = this.ReportDrained,
                 };
             }
 

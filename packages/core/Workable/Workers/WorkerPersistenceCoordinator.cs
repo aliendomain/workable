@@ -175,7 +175,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             var persisted = await this.durability.Enqueue(persistenceRequest, cancellationToken);
             if (persisted.IsAccepted && persistenceRequest.Transaction is null)
             {
-                this.durability.SignalReader();
+                this.durability.SignalReader(persistenceRequest.WorkerId);
             }
 
             return persisted.IsAccepted

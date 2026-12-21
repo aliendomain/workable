@@ -9,17 +9,6 @@ namespace Workable.SqlServer;
 
 internal sealed class WorkableSqlServerExecutionDiagnosticsRepository : IWorkExecutionDiagnosticsRepository
 {
-    private const string RequiredDmlSetOptions = """
-SET ANSI_NULLS ON;
-SET QUOTED_IDENTIFIER ON;
-SET ANSI_PADDING ON;
-SET ANSI_WARNINGS ON;
-SET ARITHABORT ON;
-SET CONCAT_NULL_YIELDS_NULL ON;
-SET NUMERIC_ROUNDABORT OFF;
-
-""";
-
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         Converters = { new JsonStringEnumConverter() },
@@ -83,7 +72,7 @@ SET NUMERIC_ROUNDABORT OFF;
         {
             await using var connection = await Open(cancellationToken);
             await using var command = connection.CreateCommand();
-            command.CommandText = RequiredDmlSetOptions + $"""
+            command.CommandText = $"""
 IF NOT EXISTS (SELECT 1 FROM {this.diagnosticsTable} WHERE DiagnosticId = @DiagnosticId)
 BEGIN
     INSERT INTO {this.diagnosticsTable}
@@ -117,7 +106,7 @@ END;
             Add(command, "@HttpClientProfilingAvailable", iteration.InstrumentationAvailability.HttpClientProfilingAvailable);
             Add(command, "@RetentionSeconds", checked((int)iteration.Retention.TotalSeconds));
             Add(command, "@CapturedAt", DateTimeOffset.UtcNow);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
         }
         catch
         {
@@ -137,7 +126,7 @@ END;
 
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 INSERT INTO {this.logsTable}
 (
     DiagnosticId, Ordinal, OccurredAt, Level, Category, EventId, EventName, Message,
@@ -198,7 +187,7 @@ WHERE diagnostics.DiagnosticId IN
         });
         Add(command, "@LogsJson", JsonSerializer.Serialize(payload, JsonOptions));
         Add(command, "@UpdatedAt", DateTimeOffset.UtcNow);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task CompleteIteration(
@@ -211,7 +200,7 @@ WHERE diagnostics.DiagnosticId IN
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
             await using var command = connection.CreateCommand();
             command.Transaction = (SqlTransaction)transaction;
-            command.CommandText = RequiredDmlSetOptions + $"""
+            command.CommandText = $"""
 UPDATE {this.diagnosticsTable}
 SET Status = @Status,
     AttemptCount = @AttemptCount,
@@ -257,7 +246,7 @@ WITH
             Add(command, "@PersistedLogCount", completion.PersistedLogCount);
             Add(command, "@DroppedLogCount", completion.DroppedLogCount);
             Add(command, "@InstrumentationJson", JsonSerializer.Serialize(completion.Instrumentation, JsonOptions));
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
         finally
@@ -284,7 +273,7 @@ WITH
             .ToArray();
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 WITH active AS
 (
     SELECT DiagnosticId
@@ -330,7 +319,7 @@ INNER JOIN expired ON expired.DiagnosticId = diagnostics.DiagnosticId;
         Add(command, "@ExpiresBefore", request.ExpiresBefore);
         Add(command, "@AbandonedBefore", request.AbandonedBefore);
         Add(command, "@ActiveDiagnosticIds", JsonSerializer.Serialize(activeDiagnosticIds));
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<WorkExecutionDiagnosticQueryResult> Query(
@@ -347,7 +336,7 @@ INNER JOIN expired ON expired.DiagnosticId = diagnostics.DiagnosticId;
         var systemName = this.GetSystemName(criteria.WorkSystemId);
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + SelectSummarySql + $"""
+        command.CommandText = SelectSummarySql + $"""
   AND (@DefinitionName IS NULL OR DefinitionName = @DefinitionName)
   AND (@WorkerId IS NULL OR WorkerId = @WorkerId)
   AND (@CompletedAfter IS NULL OR CompletedAt >= @CompletedAfter)
@@ -398,7 +387,7 @@ OFFSET 0 ROWS FETCH NEXT @Take ROWS ONLY;
         var systemName = this.GetSystemName(request.WorkSystemId);
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + SelectSummarySql + """
+        command.CommandText = SelectSummarySql + """
   AND WorkerId = @WorkerId
   AND IterationSequence = @IterationSequence;
 """;
@@ -436,7 +425,7 @@ OFFSET 0 ROWS FETCH NEXT @Take ROWS ONLY;
         var systemName = NormalizeSystemName(context.WorkSystemName);
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 DELETE FROM {this.captureRulesTable}
 WHERE PersistenceScope = @PersistenceScope
   AND ActiveUntil <= @Now;
@@ -453,7 +442,7 @@ ORDER BY CreatedAt, RuleId;
         Add(command, "@WorkSystemName", systemName);
         Add(command, "@Now", DateTimeOffset.UtcNow);
         var rules = new List<WorkExecutionDiagnosticCaptureRule>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             WorkProfileCaptureMode? captureMode = reader.IsDBNull(3)
@@ -490,7 +479,7 @@ ORDER BY CreatedAt, RuleId;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.Transaction = (SqlTransaction)transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 -- Take the system range lock before any mutation so concurrent replacements cannot
 -- both observe an empty scope. The active-rule maximum is system-wide, so writes
 -- for one system intentionally serialize on this low-frequency administration path.
@@ -553,7 +542,7 @@ VALUES
         Add(command, "@CreatedAt", rule.CreatedAt);
         Add(command, "@ActiveUntil", rule.ActiveUntil);
         Add(command, "@CreatedByJson", JsonSerializer.Serialize(rule.CreatedBy, JsonOptions));
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -564,7 +553,7 @@ VALUES
         var systemName = this.GetSystemName(request.WorkSystemId);
         await using var connection = await Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 DELETE FROM {this.captureRulesTable}
 WHERE RuleId = @RuleId
   AND PersistenceScope = @PersistenceScope
@@ -573,7 +562,7 @@ WHERE RuleId = @RuleId
         Add(command, "@RuleId", request.RuleId);
         Add(command, "@PersistenceScope", options.PersistenceScope);
         Add(command, "@WorkSystemName", systemName);
-        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+        return await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
     private const string SelectSummarySql = """
@@ -601,7 +590,7 @@ WHERE PersistenceScope = @PersistenceScope
         CancellationToken cancellationToken)
     {
         var summaries = new List<WorkExecutionDiagnosticSummary>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             WorkProfileCaptureMode? captureMode = reader.IsDBNull(13)
@@ -646,7 +635,7 @@ WHERE PersistenceScope = @PersistenceScope
         }
 
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SELECT Instrumentation, NodeCount, TimingCount, TotalTimingMilliseconds,
        MaximumTimingMilliseconds, OmittedNodeCount, DiagnosticId
 FROM {this.instrumentationTable}
@@ -654,7 +643,7 @@ WHERE DiagnosticId IN (SELECT value FROM OPENJSON(@DiagnosticIds) WITH (value un
 """;
         Add(command, "@DiagnosticIds", JsonSerializer.Serialize(summaries.Select(summary => summary.DiagnosticId)));
         var byId = new Dictionary<Guid, List<WorkExecutionInstrumentationSummary>>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var id = reader.GetGuid(6);
@@ -686,7 +675,7 @@ WHERE DiagnosticId IN (SELECT value FROM OPENJSON(@DiagnosticIds) WITH (value un
         CancellationToken cancellationToken)
     {
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SELECT TOP (@MaximumCount) Ordinal, OccurredAt, Level, Category, EventId, EventName, Message, PropertiesJson,
        ExceptionType, ExceptionMessage, ExceptionStack, TraceId, SpanId
 FROM {this.logsTable}
@@ -696,7 +685,7 @@ ORDER BY Ordinal;
         Add(command, "@DiagnosticId", diagnosticId);
         Add(command, "@MaximumCount", maximumCount);
         var logs = new List<WorkExecutionDiagnosticLogRecord>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             logs.Add(new WorkExecutionDiagnosticLogRecord(

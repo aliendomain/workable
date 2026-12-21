@@ -1,5 +1,20 @@
 # Changelog
-- [1.1.122026.1](releases/1.1.122026.1.md) - Durable worker recovery, checkpoints, suspension, explicit approval grants, and configurable decision history retention and redaction
+
+## Package versioning
+
+Starting with 2.0.0, all Workable packages share one [Semantic Versioning](https://semver.org/) number in `MAJOR.MINOR.PATCH` form. Choose the highest impact across the package family.
+
+- Increment the major number for incompatible public contract changes, including new required members on interfaces implemented by consumers. Reset minor and patch to zero.
+- Increment the minor number for backward-compatible features and reset patch to zero.
+- Increment the patch number for compatible fixes and performance improvements that preserve public behavior.
+
+For example, after 2.0.0 a compatible optimization can ship as 2.0.1, a compatible new feature as 2.1.0 and a breaking change as 3.0.0. Record the date in the release notes. Historical date-based versions and their filenames stay as published in this repository.
+
+For each release, set `PackageVersion` in [Directory.Build.props](Directory.Build.props), add `releases/<version>.md` and link it below. Pass the same version to the [NuGet publish workflow](.github/workflows/publish-nuget.yml). The assembly version is managed separately.
+
+## Releases
+
+- [2.0.0](releases/2.0.0.md) - Durable recovery, checkpoints, suspension, approvals and audit retention, SQL scheduling and queue performance improvements
 - [1.1.091326.1](releases/1.1.091326.1.md) - Durable runtime scheduling with one-time, interval, and cron timing, authorized management APIs, SQL Server persistence, admin UI controls, and dependency security updates
 - [1.1.083126.1](releases/1.1.083126.1.md) - Fail-open diagnostics health, host-scoped SQL schema initialization, bounded Entra token state, and admin UI and realtime reliability fixes
 - [1.1.082326.1](releases/1.1.082326.1.md) - Host-owned authentication, scoped discovery, SignalR hardening, secure admin sessions, and persistent diagnostics capture controls

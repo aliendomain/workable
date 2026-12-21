@@ -71,6 +71,8 @@ Focused opt-in scenarios:
 
 - `event-fanout-matrix` runs the same event fanout matrix logic as `event-fanout`, but as a dedicated single-scenario command for focused baselines.
 - `signalr-fanout-matrix` measures realtime transport fanout with a dedicated Kestrel host, live SignalR connections, low-latency publish windows, warmup validation, and bounded delivery waits.
+- `durable-sql-steady` repeats verified worker, workflow and schedule persistence operations after a separate warmup for each.
+- `durable-sql-batches` measures fixed-size claims and cleanup with and without persisted worker recovery data.
 - `durable-worker-claim-isolation` preloads durable SQL rows outside the runtime, starts a durable worker host, and isolates startup claim/materialization time, read-model catchup, claim diagnostics, and remaining durable-row counts.
 - `durable-worker-lifecycle-breakdown` measures SQL-backed durable worker admission, queue-to-executor-start latency, completion observation, read-model catchup, durability diagnostics, and durable row counts. Its `completed_per_sec` metric uses the observed window from the first queue start to the last completion observation so the reported throughput is stable even when completion observers have already drained by the time the harness awaits them. Run it with `--queue-mode durable-idempotent` or `--queue-mode durable-non-idempotent`.
 - `durable-memory-release-after-purge` measures durable worker memory retention before purge, after purge-driven cleanup, and after a clean restart. Run it with `--queue-mode durable-idempotent` or `--queue-mode durable-non-idempotent`.
@@ -92,7 +94,7 @@ When durable queueing is enabled and `--durability-connection-string` is omitted
 - Otherwise the harness looks for `docker` or `podman`, starts or reuses the `workable-sqlserver-tests` SQL Server container, and connects through the published port. OrbStack works through its Docker-compatible CLI.
 - `WORKABLE_SQLSERVER_TEST_CONTAINER_RUNTIME`, `WORKABLE_SQLSERVER_TEST_CONTAINER_IMAGE`, and `WORKABLE_SQLSERVER_TEST_CONTAINER_REUSE` are honored the same way as the integration test suite.
 
-The harness deploys the `workable_perf` schema and deletes existing durable rows before each run by default. Override those with `--durability-connection-string`, `--durability-schema`, and `--durability-reset-store false`.
+The harness defaults to the `workable_perf` schema. Select the database and schema with `--durability-connection-string` and `--durability-schema`. Use a disposable store. Scenarios that require a clean fixture reset their rows even when `--durability-reset-store false` is supplied.
 
 Use `--durable-enqueue-batch-size` and `--durable-enqueue-batch-window-ms` to tune SQL durable enqueue microbatching during admission sweeps. Batching is the default durable SQL enqueue path; these flags only change the size and coalescing window used by the run.
 
@@ -101,6 +103,102 @@ Use `--durable-claim-batch-size` to tune how many ready SQL durable queue rows e
 Use `--durable-claim-sample-capacity` to retain a bounded set of recent per-claim diagnostic samples. The default is `0`, so detailed sampling is off unless a run explicitly enables it.
 
 Use `--help` to see all options.
+
+## Measuring durable SQL batches and queue traffic
+
+Use a disposable database and set `WORKABLE_SQLSERVER_TEST_CONNECTION_STRING` first. The default setup resets the benchmark schema, including queue entries, payloads and recovery snapshots. Use a dedicated database even when running with `--durability-reset-store false`. These scenarios explicitly prepare a clean store.
+
+```powershell
+dotnet build apps/tools/Workable.PerformanceHarness -c Release
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-batches --queue-mode durable-idempotent --workers 10000 --csv-output batches.csv
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-worker-lifecycle-breakdown --queue-mode durable-idempotent --workers 10000 --parallelism 16 --sql-diagnostics client --csv-output lifecycle.csv
+```
+
+`durable-sql-batches` requires a positive multiple of 80 workers **per condition**. Each wave exercises 80 ordinary rows and 80 rows with a synthetic generation-one running snapshot and checkpoint. It alternates condition order and the order of the 32- and 48-entry claims. Each condition ends with a single lease-checked cleanup of 80 entries. Setup, data checks and final row counts are outside the individual timings. The harness rejects missing or duplicate workers, wrong inputs, incorrect recovery state and leftover rows. It reports sample count, mean, p50, p95, p99 and maximum milliseconds for each operation. Use the lifecycle scenario for execution throughput. The fixed batches exercise provider calls directly and do not run handlers or measure checkpoint creation.
+
+### Clean and churn workloads
+
+`durable-sql-steady` and `durable-sql-batches` support `--sql-fixture` and `--sql-diagnostics indexes`. Use a separate disposable database for each side of a comparison. The fixture setting controls preparation. Index diagnostics record the physical state SQL Server actually provided.
+
+| Fixture | Preparation |
+| --- | --- |
+| `current` | Default. Reset queue and workflow data as usual. SQL Server can retain recently deleted entries. |
+| `clean` | Install the schema without resetting existing rows. Check that the queue and workflow data are empty and that the sampled indexes have no live records, ghosts or version ghosts before warmup. Use a new database for each run. |
+| `churn` | Reset the benchmark queue and workflows. Prefill 6,400 workers and remove them with normal claims and lease-checked cleanup in groups of 80. Before the schedule phase of the steady scenario, create and clear two 260-schedule scopes through the scheduling fixture. |
+
+Set `WORKABLE_SQLSERVER_TEST_CONNECTION_STRING` to an isolated database before each command. Use the same scenario, size and warmup for both fixtures.
+
+```powershell
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-batches --queue-mode durable-idempotent --sql-fixture clean --sql-diagnostics indexes --workers 800 --csv-output clean.csv
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-batches --queue-mode durable-idempotent --sql-fixture churn --sql-diagnostics indexes --workers 800 --csv-output churn.csv
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-steady --queue-mode durable-idempotent --sql-fixture churn --sql-diagnostics indexes --warmup-workers 20 --workers 240 --csv-output steady-churn.csv
+```
+
+The clean check and index diagnostics require permission to read `sys.dm_db_index_physical_stats` for the benchmark tables. The harness uses detailed, table-scoped snapshots of in-row leaf data. Each metric name starts with `queue` or `schedule`, then the phase and SQL index name. `initial` verifies the clean fixture. `before` and `after` bracket measured operations outside their timers. In the steady scenario these follow warmup and precede final schedule cleanup. Worker warmup can itself produce ghosts. A repeated run can fail the clean check even when the previous run left no live rows.
+
+| Suffix | Meaning |
+| --- | --- |
+| `_records` | Leaf records currently present |
+| `_ghosts` | Deleted index entries awaiting physical removal |
+| `_version_ghosts` | Deleted entries retained for outstanding row versions |
+| `_pages` | Allocated leaf pages across partitions |
+| `_depth` | Maximum index depth |
+
+Page counts measure index size. Use a separate execution plan capture for logical reads. SQL Server background cleanup can remove ghosts at any time, even during fixture preparation. Report observed counts with timings, retain zero-ghost samples and avoid drawing conclusions from fixture labels alone. The snapshots can warm data pages, so compare like diagnostic modes and repeat with diagnostics off. Fixture preparation and verification contribute to process wall time. The per-operation timers exclude them. Batch tests check the exhaustion signal after both the first claim and the last claim of each wave. Claim metrics also separate `_first` and `_last` samples. For example, compare `ordinary_claim_48_first_p50_ms` with `ordinary_claim_48_last_p50_ms` to isolate the case where the provider needs to check for exhaustion. A one-wave run emits only the positions it exercises.
+
+### SQL compilation diagnostics
+
+Use a disposable SQL Server database with permission to create, start, inspect and drop server Extended Events sessions. The harness accepts `--sql-diagnostics compilation` on durable scenarios. The default is `off`. Run timing comparisons with tracing disabled and use separate diagnostic runs to explain the results.
+
+```powershell
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-steady --queue-mode durable-idempotent --warmup-workers 20 --workers 500 --sql-diagnostics compilation --csv-output steady.csv
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-workflow-memory-recovery --queue-mode durable-idempotent --workers 16 --sql-diagnostics compilation --csv-output recovery.csv
+dotnet run --project apps/tools/Workable.PerformanceHarness -c Release --no-build -- --scenario durable-sql-batches --queue-mode durable-idempotent --workers 800 --sql-diagnostics compilation --csv-output prefill.csv
+```
+
+`durable-sql-steady` resets the configured benchmark queue and workflow tables for the current and churn fixtures, even with `--durability-reset-store false`. It also uses the scheduling fixture in `workable_perf_scheduling` with a unique persistence scope that it clears afterward. The scope accumulates active schedules during measurement. Warmup and measured iterations combined may total up to 20,000. Each phase runs serially and excludes setup, warmup and final fixture cleanup from its counters and timings.
+
+| Metric prefix | One measured iteration |
+| --- | --- |
+| `worker` | Enqueue one worker, verify the claimed identity and delete with its lease. |
+| `workflow` | Upsert one running snapshot, read back the run ID and status and delete the run. |
+| `schedule` | Create one future schedule and read back its ID. |
+
+Other durable scenarios use the `sql` prefix and count the entire scenario, including setup, prefill, restart and cleanup. Use the steady scenario to separate recurring costs from startup. It measures provider calls directly and omits handler execution, workflow branches and schedule dispatch.
+
+| Metric suffix | Interpretation |
+| --- | --- |
+| `_rpc`, `_batches` | Completed SQL RPC and language batch events. Connection resets and setup can contribute. |
+| `_recompiles` | Total SQL statement recompile events. Initial compilation and plan cache misses are outside this count. |
+| `_recompile_set` | Changed session options. Investigate any nonzero result in these scenarios. |
+| `_recompile_deferred`, `_recompile_statistics`, `_recompile_schema`, `_recompile_other` | Deferred statement compilation, statistics changes, schema changes and remaining SQL Server causes. Compare like workloads before treating them as regressions. |
+
+A unique application name identifies the benchmark connections. Untagged database activity is outside the measurement. A temporary `WorkablePerf_` session uses an event counter and a histogram of recompile cause IDs. These targets retain aggregates only. Missing activity, dropped events or buffers, truncated targets and inconsistent totals fail the diagnostic. The harness drops the session on exit. After a process crash, inspect the disposable instance for orphaned sessions. Startup is disabled.
+
+### Lifecycle overlap diagnostics
+
+The `client` and `scheduler` modes of `--sql-diagnostics` apply to `durable-worker-lifecycle-breakdown` only.
+
+| Mode | Behavior |
+| --- | --- |
+| `off` | Default. No listener or server tracing. Use this for the primary comparison. |
+| `client` | Observe SqlClient insert, ready claim and cleanup command intervals. Requires no Extended Events permissions. |
+| `scheduler` | Also create a temporary server Extended Events session on an isolated SQL Server instance. Requires create, start, view and drop permissions. |
+
+The scheduler option filters completed RPCs to this process and database, with a minimum duration of 2 ms. It captures session and scheduler identifiers with statement collection disabled. The in-memory ring buffer is bounded. The session name starts with `WorkablePerf_`, startup is off, and the harness drops it on exit. After a process crash check for an orphaned session on the isolated instance. Allow for a final event dispatch interval outside the timed work. A truncated or incomplete target disables scheduler attribution. If a sampled SQL session changes schedulers or has no scheduler observations, affected overlaps are unknown. A stable sampled assignment is an estimate. Short commands and changes between samples can be missed.
+
+`sql_insert_*` groups inserts by the other observed commands already running on different SQL sessions for at least 2 ms before and after insert submission. `idle` means no qualifying overlap. `same` means at least one shared scheduler, `different` means only other schedulers and `unknown` means insufficient scheduler data, including all overlaps in client mode. An overlap alone does not establish a wait. Client command intervals end when SqlClient returns the reader or completes the command. The existing lifecycle claim duration includes consuming and materializing results. Avoid adding overlapping durations.
+
+The listener retains at most 100,000 command samples per run. Check `sql_samples_omitted`, `sql_command_errors`, `sql_scheduler_events` and `sql_scheduler_incomplete` before interpreting timings. No payloads, parameter values, SQL statements or connection strings are included in the metrics.
+
+### Repeatable comparison
+
+1. Use identical SDK, runtime, SQL build, database settings, isolation, worker count, producer concurrency and host settings. Record the revisions and server topology. Use a fresh isolated database or consistently reset the benchmark schema. Avoid other load, affinity changes and connection-pool manipulation.
+2. Alternate baseline-first and candidate-first pairs. Retain every run, including slow ones. Check accepted, executor, completed and remaining entry counts and reader, cleanup and lease failures. Report correctness failures separately.
+3. Compare paired changes and their range alongside process medians and tail latency. Record claim attempts, empty claims, entries per claim and queue-to-start latency. Repeat with diagnostics enabled on both builds, reporting tracing overhead separately. A no-overlap subset cannot establish the overall effect.
+4. Confirm on a dedicated test SQL Server with representative network and log storage before extrapolating LocalDB results. Check compilation events, CPU, logical reads and waits. Faster individual calls can increase traffic.
+
+After building Release, run `./apps/tools/Workable.PerformanceHarness/Test-DurableSqlBenchmarks.ps1` to exercise the CLI and verify CSV counts and group totals. Add `-Indexes` on a fresh database to verify clean and churn boundaries, live-row counts and diagnostic output. Add `-Scheduler` for scheduler attribution and `-Compilation` for prefill, steady-state and workflow recovery checks on a disposable instance with Extended Events permissions. The compilation check expects zero SET recompiles and zero standalone batches for steady workflow persistence.
 
 ## BenchmarkDotNet baselines
 

@@ -8,8 +8,8 @@
     <PackageIcon>workable-favicon.png</PackageIcon>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <Version>0.1.0</Version>
-    <!-- Date-based NuGet versions can exceed the numeric limits for CLR assembly versions. -->
-    <PackageVersion>1.1.122026.1</PackageVersion>
+    <!-- Keep assembly identity separate from the shared NuGet version. See CHANGELOG.md. -->
+    <PackageVersion>2.0.0</PackageVersion>
     <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
 

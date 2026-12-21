@@ -38,7 +38,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
             SingleReader = true,
             SingleWriter = false,
         });
-    private readonly SemaphoreSlim readerSignal = new(0, 1);
+    private readonly DurableReaderSignal readerSignal = new();
     private readonly TimeSpan defaultReaderPollInterval = readerPollInterval ?? WorkQueueDurabilityConfiguration.DefaultFallbackPollingInterval;
     private readonly TimeSpan leaseRenewalInterval = leaseRenewalInterval ?? TimeSpan.FromSeconds(10);
     private readonly TimeSpan retryDelay = retryDelay ?? TimeSpan.FromSeconds(1);
@@ -50,8 +50,6 @@ internal sealed class WorkQueueDurabilityCoordinator(
     private readonly bool recordClaimSamples = recentClaimSampleCapacity > 0;
     private readonly IWorkPersistenceStore? activeStore = store;
     private long readerPollIntervalTicks = (readerPollInterval ?? WorkQueueDurabilityConfiguration.DefaultFallbackPollingInterval).Ticks;
-    private long readerSignals;
-    private int readerSignalPending;
     private Task? readerTask;
     private Task? failedRecoveryTask;
     private Task? leaseRenewalTask;
@@ -76,7 +74,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
     }
 
-    internal long ReaderSignals => Volatile.Read(ref this.readerSignals);
+    internal long ReaderSignals => this.readerSignal.Count;
 
     public async Task InitializeAndDrain(
         IReadOnlyList<WorkDefinition> definitions,
@@ -316,16 +314,12 @@ internal sealed class WorkQueueDurabilityCoordinator(
         await flushed.Task.WaitAsync(cancellationToken);
     }
 
-    public void SignalReader()
+    public void SignalReader(WorkerId? workerId = null)
     {
-        if (this.activeStore is null ||
-            Interlocked.Exchange(ref this.readerSignalPending, 1) == 1)
+        if (this.activeStore is not null)
         {
-            return;
+            this.readerSignal.Notify(workerId);
         }
-
-        Interlocked.Increment(ref this.readerSignals);
-        this.readerSignal.Release();
     }
 
     public void SignalAccepted(WorkerRecord worker)
@@ -358,7 +352,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
             _ => new AcceptedWorkerWaiter(
                 DateTimeOffset.UtcNow,
                 new TaskCompletionSource<WorkerRecord>(TaskCreationOptions.RunContinuationsAsynchronously)));
-        this.SignalReader();
+        this.SignalReader(workerId);
 
         if (getExisting(workerId) is { } materialized)
         {
@@ -495,11 +489,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
             {
                 if (waitForSignal)
                 {
-                    var signaled = await this.WaitForReaderSignalOrFallback(cancellationToken);
-                    if (signaled)
-                    {
-                        Interlocked.Exchange(ref this.readerSignalPending, 0);
-                    }
+                    await this.readerSignal.WaitAsync(this.ReaderPollInterval, cancellationToken);
                 }
 
                 await this.DrainReadyUntilEmpty(cancellationToken);
@@ -555,9 +545,6 @@ internal sealed class WorkQueueDurabilityCoordinator(
             }
         }
     }
-
-    private Task<bool> WaitForReaderSignalOrFallback(CancellationToken cancellationToken)
-        => this.readerSignal.WaitAsync(this.ReaderPollInterval, cancellationToken);
 
     private void QueueCleanup(
         WorkerId workerId,
@@ -874,7 +861,8 @@ internal sealed class WorkQueueDurabilityCoordinator(
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            if (await this.DrainReadyOnce(cancellationToken) == 0)
+            this.readerSignal.BeginClaim();
+            if (!await this.DrainReadyOnce(cancellationToken))
             {
                 return;
             }
@@ -932,11 +920,11 @@ internal sealed class WorkQueueDurabilityCoordinator(
         cancellationToken.ThrowIfCancellationRequested();
     }
 
-    private async Task<int> DrainReadyOnce(CancellationToken cancellationToken)
+    private async Task<bool> DrainReadyOnce(CancellationToken cancellationToken)
     {
         if (this.activeStore is null)
         {
-            return 0;
+            return false;
         }
 
         var request = new WorkQueueDurabilityClaimRequest(
@@ -975,7 +963,18 @@ internal sealed class WorkQueueDurabilityCoordinator(
                 this.recordClaimSamples ? DateTimeOffset.UtcNow : null);
         }
 
-        return entries.Count;
+        if (entries.Count == 0)
+        {
+            return false;
+        }
+
+        if (!entries[^1].ReadyQueueDrained)
+        {
+            return true;
+        }
+
+        this.readerSignal.Acknowledge(entries);
+        return false;
     }
 
     private async Task<int> RecoverFailedOnce(CancellationToken cancellationToken)

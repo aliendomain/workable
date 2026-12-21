@@ -163,6 +163,18 @@ Executor code can tell interruption from explicit cancellation by checking `IWor
 
 SQL Server treats `LeaseId` as a fencing token. Lease renewal, failed-row retention, and final cleanup all require the current lease id for queue-backed work. If renewal or cleanup affects no rows, the integration reports a lost lease and Workable interrupts the local worker with `WorkInterruptionReason.LeaseLost` instead of letting stale execution finalize a row claimed by another runtime.
 
+## SQL command compilation and reader behavior
+
+Queue, lifecycle, workflow, schedule and execution-diagnostics commands that require DML session settings now apply them before compiling a parameterized inner batch through `sys.sp_executesql`. SQL text and values are bound separately. This allows plan reuse under the required settings within the same command and transaction. Normal recompilation for statistics changes or deferred compilation is still possible. Existing leases, recovery reads, approval history and at-least-once delivery semantics are unchanged. No new schema, stored procedure deployment or server-wide settings are required.
+
+For new persistence commands, bind every value first and call `WithDmlOptions()` once immediately before execution when the statement requires the indexed-table settings. Keep the seven options out of the inner SQL body. The wrapper compiles that body after the options take effect, in the existing transaction. A separate setup command on every write adds another round trip. Workflow writes, transactional enqueues and idempotency reservations now rely on command-scoped options and leave caller session options intact. Keep transaction semantics such as isolation and `XACT_ABORT` explicit where required. Schema scripts establish their settings in a separate batch.
+
+Test new transactional paths against SQL Server with incompatible session settings. Verify commit, rollback, caller settings and expected command round trips. Use the [compilation diagnostics](../../../apps/tools/Workable.PerformanceHarness/README.md#sql-compilation-diagnostics) to compare warmed workloads and the full scenario before attributing recompiles to session options.
+
+Scheduling schema version 3 adds `Status` and `DefinitionName` to the included columns of `IX_WorkableWorkSchedules_RetainedCreator`. The admission query uses a scoped seek on this index with update and serializable range locks. The seven quotas share one aggregate, so work still grows with schedules retained in that system. Existing versions 1 and 2 upgrade in order without losing schedules. The index rebuild can block writes and requires space. Plan the upgrade accordingly. Run `schema apply` before switching providers when automatic deployment is disabled. Validation checks both the version and included columns.
+
+An unrestricted SQL claim reads one extra candidate in ready-index order. If that candidate exists the provider leases only the requested batch and keeps the reader draining. Otherwise it checks for more visible work after leasing. Queue schema version 6 and the ready index definition are unchanged. The reader uses the provider's final-entry exhaustion indication to avoid a redundant query. Other providers keep draining until empty by default. See [queue notifications](../../../docs/guides/configuration/queue-durability.md#operational-notes) and [SQL benchmark diagnostics](../../../apps/tools/Workable.PerformanceHarness/README.md#measuring-durable-sql-batches-and-queue-traffic).
+
 ## Schema CLI
 
 The SQL Server integration includes a CLI project at `apps/tools/Workable.SqlServer.Cli`.

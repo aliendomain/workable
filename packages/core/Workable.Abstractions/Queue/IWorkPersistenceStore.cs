@@ -388,6 +388,12 @@ public sealed record WorkQueueDurabilityEntry(
     /// <summary>Recovery state read with the claim. Generation zero indicates an empty record. Null requests a separate load.</summary>
     public WorkRecovery? Recovery { get; init; }
 
+    /// <summary>
+    /// On the final entry, indicates that the store verified there was no more visible ready
+    /// work for this system. A short batch alone does not establish this. The default keeps
+    /// draining until an empty claim. Notifications and fallback polling remain active.
+    /// </summary>
+    public bool ReadyQueueDrained { get; init; }
 
     /// <summary>
     /// Gets the origin metadata extracted from <see cref="RequestContext"/>.

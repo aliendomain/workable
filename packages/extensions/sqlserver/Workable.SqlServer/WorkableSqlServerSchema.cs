@@ -8,7 +8,7 @@ public static class WorkableSqlServerSchema
     private const int SchemaVersion = 6;
     private const int WorkflowSchemaVersion = 4;
     private const int ExecutionDiagnosticsSchemaVersion = 7;
-    private const int SchedulingSchemaVersion = 2;
+    private const int SchedulingSchemaVersion = 3;
     private const string QueueDurabilityComponent = "QueueDurability";
     private const string WorkflowPersistenceComponent = "WorkflowPersistence";
     private const string ExecutionDiagnosticsComponent = "ExecutionDiagnostics";
@@ -691,18 +691,7 @@ BEGIN
     EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_ActiveDefinition ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, Status, DefinitionName, ScheduleId);');
 END
 """,
-            $"""
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes indexes
-    INNER JOIN sys.tables tables ON tables.object_id = indexes.object_id
-    INNER JOIN sys.schemas schemas ON schemas.schema_id = tables.schema_id
-    WHERE schemas.name = N'{escapedSchemaName}'
-      AND tables.name = N'WorkSchedules'
-      AND indexes.name = N'IX_WorkableWorkSchedules_RetainedCreator')
-BEGIN
-    EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes);');
-END
-""",
+            CreateSchedulingQuotaIndexBatch(dynamicSchedulesTable),
             $"""
 IF NOT EXISTS (
     SELECT 1 FROM sys.indexes indexes
@@ -759,6 +748,28 @@ BEGIN
 END
 """,
         ];
+
+    private static string QuotaIndexCoverage(string objectId)
+        => $"""
+SELECT COUNT(*) FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+WHERE i.object_id = {objectId}
+  AND i.name = N'IX_WorkableWorkSchedules_RetainedCreator'
+  AND ic.is_included_column = 1
+  AND COL_NAME(ic.object_id, ic.column_id) IN (N'PayloadSizeBytes', N'Status', N'DefinitionName')
+""";
+
+    private static string CreateSchedulingQuotaIndexBatch(string dynamicSchedulesTable)
+    {
+        var objectId = $"OBJECT_ID(N'{dynamicSchedulesTable}')";
+        var create = $"CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes, Status, DefinitionName)";
+        return $"""
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = {objectId} AND name = N'IX_WorkableWorkSchedules_RetainedCreator')
+    EXEC(N'{create};');
+ELSE IF ({QuotaIndexCoverage(objectId)}) <> 3
+    EXEC(N'{create} WITH (DROP_EXISTING = ON);');
+""";
+    }
 
     private static IReadOnlyList<string> CreateQueueDurabilityVersion4Batches(
         string escapedSchemaName,
@@ -1159,6 +1170,11 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
                 CreateSchedulingVersion2Batches(
                     escapedSchemaName,
                     EscapeLiteral($"{schema}.[WorkSchedules]"))),
+            new SchemaMigration(
+                SchedulingComponent,
+                FromVersion: 2,
+                ToVersion: 3,
+                [CreateSchedulingQuotaIndexBatch(EscapeLiteral($"{schema}.[WorkSchedules]"))]),
         };
         var currentVersions = new[]
         {
@@ -1716,6 +1732,12 @@ WHERE schemas.name = @SchemaName AND tables.name = @Name;
         {
             var existingIndexes = await ReadExistingIndexes(connection, schemaName, table, cancellationToken);
             missing.AddRange(indexes.Where(index => !existingIndexes.Contains(index)));
+        }
+
+        if (await Scalar<int>(connection, QuotaIndexCoverage("OBJECT_ID(QUOTENAME(@SchemaName) + N'.[WorkSchedules]')"),
+            schemaName, cancellationToken) != 3)
+        {
+            missing.Add("IX_WorkableWorkSchedules_RetainedCreator INCLUDE (PayloadSizeBytes, Status, DefinitionName)");
         }
 
         if (!missing.Any(item => item.StartsWith($"{schemaName}.SchemaVersion", StringComparison.Ordinal)))

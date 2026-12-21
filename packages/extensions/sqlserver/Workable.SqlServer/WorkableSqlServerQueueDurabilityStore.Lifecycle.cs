@@ -33,7 +33,7 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
         await using var connection = new SqlConnection(this.options.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
             SET XACT_ABORT ON;
             BEGIN TRANSACTION;
             DECLARE @system nvarchar(256);
@@ -69,7 +69,7 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
         Add(command, "@decidedAt", audit?.DecidedAt);
         Add(command, "@retainUntil", audit?.RetainUntil);
         Add(command, "@decision", audit is null ? null : JsonSerializer.Serialize(audit, JsonOptions));
-        if (await command.ExecuteScalarAsync(cancellationToken) is not 1)
+        if (await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken) is not 1)
         {
             throw new WorkQueueDurabilityLeaseLostException(lease);
         }
@@ -103,13 +103,13 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
         await using var connection = new SqlConnection(this.options.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
             DELETE TOP (500) FROM {this.Schema}.WorkApprovalHistory
             WHERE WorkSystemName = @system AND RetainUntil <= SYSDATETIMEOFFSET();
             SELECT @@ROWCOUNT;
             """;
         Add(command, "@system", NormalizeWorkSystemName(systemName));
-        return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
+        return (int)(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken))!;
     }
 
     public async Task<bool> TryReserveExecution(WorkQueueDurabilityLease lease, CancellationToken cancellationToken)
@@ -117,7 +117,7 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
         await using var connection = new SqlConnection(this.options.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
             SET XACT_ABORT ON;
             DECLARE @resource nvarchar(512), @result int;
             SELECT @resource = CONCAT(N'WorkableQueueClaim:', WorkSystemName)
@@ -147,7 +147,7 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
             """;
         Add(command, "@id", lease.WorkerId.Value);
         Add(command, "@lease", lease.LeaseId);
-        return await command.ExecuteScalarAsync(cancellationToken) switch
+        return await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken) switch
         {
             1 => true,
             0 => false,

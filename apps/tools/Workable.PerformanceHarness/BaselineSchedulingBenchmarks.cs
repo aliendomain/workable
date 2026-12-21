@@ -555,20 +555,25 @@ internal sealed class SqlScheduleBenchmarkStore
     public static async Task<SqlScheduleBenchmarkStore> Create(string persistenceScope)
     {
         var environment = await BenchmarkSqlServerEnvironment.GetShared();
+        return await Create(persistenceScope, environment.ConnectionString);
+    }
+
+    public static async Task<SqlScheduleBenchmarkStore> Create(string persistenceScope, string connectionString)
+    {
         await BenchmarkSqlServerEnvironment.PrepareSchema(
-            environment.ConnectionString,
+            connectionString,
             SchemaName,
             resetStore: false);
         var options = new WorkableSqlServerPersistenceOptions
         {
-            ConnectionString = environment.ConnectionString,
+            ConnectionString = connectionString,
             SchemaName = SchemaName,
             PersistenceScope = persistenceScope,
             AutoDeploySchema = false,
         };
         var store = new WorkableSqlServerScheduleStore(options);
         await store.Initialize(new(SystemName));
-        return new(environment.ConnectionString, persistenceScope, store);
+        return new(connectionString, persistenceScope, store);
     }
 
     public WorkSchedulePersistenceRecord CreateRecord(

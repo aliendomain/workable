@@ -558,7 +558,14 @@ static void PrintOptions(HarnessOptions options, string? durabilityDescription)
     if (options.QueueMode.IsDurable())
     {
         Console.WriteLine($"  SQL schema:         {options.DurabilitySchemaName}");
-        Console.WriteLine($"  Reset durable rows: {options.DurabilityResetStore}");
+        if (options.Scenario.Trim().ToLowerInvariant() is "durable-sql-steady" or "durable-sql-batches")
+        {
+            Console.WriteLine($"  SQL fixture:        {options.SqlFixture}");
+        }
+        else
+        {
+            Console.WriteLine($"  Reset durable rows: {options.DurabilityResetStore}");
+        }
         Console.WriteLine($"  SQL batch size:     {options.DurableEnqueueBatchSize:N0}");
         Console.WriteLine($"  SQL batch window:   {options.DurableEnqueueBatchWindowMs:N0} ms");
         Console.WriteLine($"  SQL claim batch:    {options.DurableClaimBatchSize:N0}");
@@ -927,6 +934,8 @@ internal sealed record HarnessOptions(
     int DurableEnqueueBatchWindowMs,
     int DurableClaimBatchSize,
     int DurableClaimSampleCapacity,
+    string SqlDiagnostics,
+    string SqlFixture,
     string? CsvOutputPath,
     bool ShowHelp)
 {
@@ -955,6 +964,8 @@ internal sealed record HarnessOptions(
             DurableEnqueueBatchWindowMs: (int)WorkableSqlServerQueueDurabilityOptions.DefaultEnqueueBatchWindow.TotalMilliseconds,
             DurableClaimBatchSize: WorkableSqlServerQueueDurabilityOptions.DefaultClaimBatchSize,
             DurableClaimSampleCapacity: 0,
+            SqlDiagnostics: "off",
+            SqlFixture: "current",
             CsvOutputPath: null,
             ShowHelp: false);
 
@@ -994,9 +1005,27 @@ internal sealed record HarnessOptions(
                 "--durable-enqueue-batch-window-ms" => options with { DurableEnqueueBatchWindowMs = NonNegativeInt(name, value) },
                 "--durable-claim-batch-size" => options with { DurableClaimBatchSize = PositiveInt(name, value) },
                 "--durable-claim-sample-capacity" => options with { DurableClaimSampleCapacity = NonNegativeInt(name, value) },
+                "--sql-diagnostics" when value is "off" or "client" or "scheduler" or "compilation" or "indexes" => options with { SqlDiagnostics = value },
+                "--sql-fixture" when value is "current" or "clean" or "churn" => options with { SqlFixture = value },
                 "--csv-output" => options with { CsvOutputPath = Required(name, value) },
                 _ => throw new ArgumentException($"Unknown option '{name}'. Use --help for supported options."),
             };
+        }
+
+        if ((options.SqlDiagnostics == "indexes" || options.SqlFixture != "current") &&
+            options.Scenario.Trim().ToLowerInvariant() is not ("durable-sql-batches" or "durable-sql-steady"))
+        {
+            throw new ArgumentException("Index diagnostics and SQL fixtures require durable-sql-batches or durable-sql-steady.");
+        }
+
+        if (options.SqlDiagnostics == "compilation" && !options.Scenario.StartsWith("durable-", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Compilation diagnostics require a durable-* scenario.");
+        }
+
+        if (options.SqlDiagnostics is "client" or "scheduler" && options.Scenario != "durable-worker-lifecycle-breakdown")
+        {
+            throw new ArgumentException("--sql-diagnostics requires durable-worker-lifecycle-breakdown.");
         }
 
         return options;
@@ -1011,7 +1040,7 @@ internal sealed record HarnessOptions(
         Console.WriteLine("  dotnet run --project src/Workable.PerformanceHarness -c Release -- --benchmarks [BenchmarkDotNet options]");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --scenario <name>                  Scenario: lifecycle-fanout, all, queue-only, dequeue-only, start-to-completion, completion-only, mixed-queue-complete, completion-while-queue-heavy, queue-while-completion-heavy, mixed-90-10, mixed-50-50, mixed-10-90, read-model-latency, visibility-latency, index-update-cost, memory-growth, memory-release-after-purge, durable-worker-claim-isolation, durable-worker-lifecycle-breakdown, durable-memory-release-after-purge, durable-workflow-memory-recovery, event-fanout, event-delivery, change-stream-fanout, event-fanout-matrix, subscription-churn, subscription-memory-release, publish-under-churn, signalr-fanout-matrix. Default: lifecycle-fanout");
+        Console.WriteLine("  --scenario <name>                  Scenario: lifecycle-fanout, all, queue-only, dequeue-only, start-to-completion, completion-only, mixed-queue-complete, completion-while-queue-heavy, queue-while-completion-heavy, mixed-90-10, mixed-50-50, mixed-10-90, read-model-latency, visibility-latency, index-update-cost, memory-growth, memory-release-after-purge, durable-sql-batches, durable-sql-steady, durable-worker-claim-isolation, durable-worker-lifecycle-breakdown, durable-memory-release-after-purge, durable-workflow-memory-recovery, event-fanout, event-delivery, change-stream-fanout, event-fanout-matrix, subscription-churn, subscription-memory-release, publish-under-churn, signalr-fanout-matrix. Default: lifecycle-fanout");
         Console.WriteLine("  --queue-mode <mode>               Queue mode: in-memory, durable-idempotent, durable-non-idempotent. Default: in-memory");
         Console.WriteLine("  --workers <n>                     Workers to queue. Default: 1000");
         Console.WriteLine("  --parallelism <n>                 Concurrent queue/wait operations. Default: processor count");
@@ -1032,6 +1061,8 @@ internal sealed record HarnessOptions(
         Console.WriteLine("  --durable-enqueue-batch-size <n>  SQL durable enqueue microbatch size. Default: 64");
         Console.WriteLine("  --durable-enqueue-batch-window-ms <n> SQL durable enqueue microbatch window in milliseconds. Default: 1");
         Console.WriteLine("  --durable-claim-batch-size <n>    SQL durable claim batch size. Default: 7500");
+        Console.WriteLine("  --sql-fixture <mode>               current (default), clean or churn for durable-sql-batches and durable-sql-steady.");
+        Console.WriteLine("  --sql-diagnostics <mode>           off (default), indexes (SQL batches/steady), compilation (durable-*), client or scheduler (lifecycle breakdown only). Compilation and scheduler require Extended Events.");
         Console.WriteLine("  --durable-claim-sample-capacity <n> Keep the last n detailed durable claim samples. Default: 0");
         Console.WriteLine("  --csv-output <path>               Write scenario metrics to CSV.");
         Console.WriteLine("  --benchmarks                      Run BenchmarkDotNet baselines. Default filter: *Baseline*");
