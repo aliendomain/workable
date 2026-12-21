@@ -11,16 +11,6 @@ namespace Workable.SqlServer;
 internal sealed class WorkableSqlServerScheduleStore : IWorkScheduleStore
 {
     private const int MaximumDefinitionNameLength = 450;
-    private const string RequiredDmlSetOptions = """
-SET ANSI_NULLS ON;
-SET QUOTED_IDENTIFIER ON;
-SET ANSI_PADDING ON;
-SET ANSI_WARNINGS ON;
-SET ARITHABORT ON;
-SET CONCAT_NULL_YIELDS_NULL ON;
-SET NUMERIC_ROUNDABORT OFF;
-
-""";
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -77,7 +67,7 @@ SET NUMERIC_ROUNDABORT OFF;
 
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
 BEGIN TRANSACTION;
@@ -94,63 +84,29 @@ IF @PayloadSizeBytes > @MaximumSchedulePayloadBytes
 BEGIN
     SET @CreationStatus = 1;
 END
-ELSE IF (SELECT COUNT(1)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName) >= @MaximumRetainedSchedules
-BEGIN
-    SET @CreationStatus = 4;
-END
-ELSE IF (SELECT COUNT(1)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName
-      AND CreatedByKey = @CreatedByKey) >= @MaximumRetainedSchedulesPerActor
-BEGIN
-    SET @CreationStatus = 5;
-END
-ELSE IF COALESCE((SELECT SUM(PayloadSizeBytes)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName), 0) + @PayloadSizeBytes > @MaximumRetainedPayloadBytes
-BEGIN
-    SET @CreationStatus = 6;
-END
-ELSE IF COALESCE((SELECT SUM(PayloadSizeBytes)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName
-      AND CreatedByKey = @CreatedByKey), 0) + @PayloadSizeBytes > @MaximumRetainedPayloadBytesPerActor
-BEGIN
-    SET @CreationStatus = 7;
-END
-ELSE IF (SELECT COUNT(1)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName
-      AND Status = N'Active') >= @MaximumActiveSchedules
-BEGIN
-    SET @CreationStatus = 2;
-END
-ELSE IF (SELECT COUNT(1)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName
-      AND CreatedByKey = @CreatedByKey
-      AND Status = N'Active') >= @MaximumActiveSchedulesPerActor
-BEGIN
-    SET @CreationStatus = 8;
-END
-ELSE IF (SELECT COUNT(1)
-    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK)
-    WHERE PersistenceScope = @PersistenceScope
-      AND WorkSystemName = @WorkSystemName
-      AND DefinitionName = @DefinitionName
-      AND Status = N'Active') >= @MaximumActiveSchedulesPerDefinition
-BEGIN
-    SET @CreationStatus = 3;
-END
 ELSE
+BEGIN
+    -- Check all quotas against the same locked range, in admission precedence order.
+    SELECT @CreationStatus = CASE
+        WHEN COUNT_BIG(*) >= @MaximumRetainedSchedules THEN 4
+        WHEN COUNT_BIG(CASE WHEN CreatedByKey = @CreatedByKey THEN 1 END) >= @MaximumRetainedSchedulesPerActor THEN 5
+        WHEN COALESCE(SUM(PayloadSizeBytes), 0) > @MaximumRetainedPayloadBytes - @PayloadSizeBytes THEN 6
+        WHEN COALESCE(SUM(CASE WHEN CreatedByKey = @CreatedByKey THEN PayloadSizeBytes ELSE 0 END), 0)
+            > @MaximumRetainedPayloadBytesPerActor - @PayloadSizeBytes THEN 7
+        WHEN COUNT_BIG(CASE WHEN Status = N'Active' THEN 1 END) >= @MaximumActiveSchedules THEN 2
+        WHEN COUNT_BIG(CASE WHEN Status = N'Active' AND CreatedByKey = @CreatedByKey THEN 1 END)
+            >= @MaximumActiveSchedulesPerActor THEN 8
+        WHEN COUNT_BIG(CASE WHEN Status = N'Active' AND DefinitionName = @DefinitionName THEN 1 END)
+            >= @MaximumActiveSchedulesPerDefinition THEN 3
+        ELSE 0
+    END
+    FROM {this.schedulesTable} WITH (UPDLOCK, HOLDLOCK,
+        FORCESEEK(IX_WorkableWorkSchedules_RetainedCreator (PersistenceScope, WorkSystemName)))
+    WHERE PersistenceScope = @PersistenceScope
+      AND WorkSystemName = @WorkSystemName;
+END;
+
+IF @CreationStatus = 0
 BEGIN
     IF @OccurrenceUsageId IS NULL
     BEGIN
@@ -191,7 +147,7 @@ SELECT @CreationStatus;
         Add(command, "@MaximumRetainedSchedulesPerActor", request.MaximumRetainedSchedulesPerActor);
         Add(command, "@MaximumRetainedPayloadBytes", request.MaximumRetainedPayloadBytes);
         Add(command, "@MaximumRetainedPayloadBytesPerActor", request.MaximumRetainedPayloadBytesPerActor);
-        var result = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+        var result = Convert.ToInt32(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken));
         return result switch
         {
             0 => WorkScheduleStoreCreationStatus.Accepted,
@@ -214,7 +170,7 @@ SELECT @CreationStatus;
         ArgumentNullException.ThrowIfNull(hostEnd);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 UPDATE {this.hostsTable}
 SET ObservedAt = CASE WHEN ObservedAt < @EndedAt THEN @EndedAt ELSE ObservedAt END,
     AvailableThrough = CASE WHEN AvailableThrough > @EndedAt THEN @EndedAt ELSE AvailableThrough END
@@ -225,7 +181,7 @@ WHERE HostRunId = @HostRunId
         AddScope(command, hostEnd.WorkSystemName);
         Add(command, "@HostRunId", hostEnd.HostRunId);
         Add(command, "@EndedAt", hostEnd.EndedAt);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<IReadOnlySet<DateTimeOffset>> FindAvailableTimes(
@@ -240,7 +196,7 @@ WHERE HostRunId = @HostRunId
 
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SELECT DISTINCT requested.ScheduledAt
 FROM OPENJSON(@ScheduledTimesJson)
 WITH (ScheduledAt datetimeoffset '$') requested
@@ -257,7 +213,7 @@ WHERE EXISTS
         AddScope(command, request.WorkSystemName);
         Add(command, "@ScheduledTimesJson", Serialize(request.ScheduledTimes));
         var available = new HashSet<DateTimeOffset>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             available.Add(reader.GetFieldValue<DateTimeOffset>(0));
@@ -273,7 +229,7 @@ WHERE EXISTS
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + SelectScheduleColumns + Environment.NewLine + $"""
+        command.CommandText = SelectScheduleColumns + Environment.NewLine + $"""
 FROM {this.schedulesTable}
 WHERE PersistenceScope = @PersistenceScope
   AND WorkSystemName = @WorkSystemName
@@ -281,7 +237,7 @@ WHERE PersistenceScope = @PersistenceScope
 """;
         AddScope(command, request.WorkSystemName);
         Add(command, "@ScheduleId", request.ScheduleId.Value);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadSchedule(reader) : null;
     }
 
@@ -292,7 +248,7 @@ WHERE PersistenceScope = @PersistenceScope
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"SELECT TOP (@Take) " + ScheduleSummaryColumnList + Environment.NewLine + $"""
+        command.CommandText = $"SELECT TOP (@Take) " + ScheduleSummaryColumnList + Environment.NewLine + $"""
 FROM {this.schedulesTable}
 WHERE PersistenceScope = @PersistenceScope
   AND WorkSystemName = @WorkSystemName
@@ -314,7 +270,7 @@ ORDER BY CreatedAt DESC, ScheduleId;
         Add(command, "@CursorCreatedAt", request.Cursor?.CreatedAt);
         Add(command, "@CursorScheduleId", request.Cursor?.ScheduleId.Value);
         var schedules = new List<WorkScheduleSummary>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             schedules.Add(ReadScheduleSummary(reader));
@@ -330,7 +286,7 @@ ORDER BY CreatedAt DESC, ScheduleId;
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SELECT COUNT(1),
        COUNT(CASE WHEN NextRunAt IS NOT NULL THEN 1 END),
        COUNT(CASE WHEN JSON_VALUE(TimingJson, '$.interval') IS NOT NULL OR
@@ -364,7 +320,7 @@ ORDER BY NextRunAt, ScheduleId;
         try
         {
             var schedules = new List<WorkScheduleSummary>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
             var activeScheduleCount = 0;
             var upcomingScheduleCount = 0;
             var recurringScheduleCount = 0;
@@ -403,7 +359,7 @@ ORDER BY NextRunAt, ScheduleId;
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 DECLARE @RecentScheduleIds TABLE
 (
     ScheduleId uniqueidentifier NOT NULL PRIMARY KEY,
@@ -543,7 +499,7 @@ ORDER BY AttemptedAt DESC, OccurrenceId;
         var occurrences = new List<WorkScheduleOccurrence>();
         try
         {
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
                 if (!reader.IsDBNull(0))
@@ -607,7 +563,7 @@ ORDER BY AttemptedAt DESC, OccurrenceId;
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 UPDATE {this.schedulesTable}
 SET Status = N'Canceled',
     NextRunAt = NULL,
@@ -630,7 +586,7 @@ WHERE PersistenceScope = @PersistenceScope
         var serializedCanceler = Serialize(request.CanceledBy);
         Add(command, "@CanceledByJson", serializedCanceler);
         Add(command, "@AdditionalPayloadSizeBytes", Encoding.UTF8.GetByteCount(serializedCanceler));
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadSchedule(reader) : null;
     }
 
@@ -682,7 +638,7 @@ BEGIN
 END;
 
 """;
-        command.CommandText = RequiredDmlSetOptions + observationCommand + $"""
+        command.CommandText = observationCommand + $"""
 ;WITH CandidateSchedules AS
 (
     SELECT TOP (@MaximumCount)
@@ -728,7 +684,7 @@ OUTPUT {OutputScheduleColumnList};
             Add(command, "@DeleteEndedBefore", observation.DeleteEndedBefore);
         }
         var claims = new List<WorkScheduleClaim>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var schedule = ReadSchedule(reader);
@@ -749,7 +705,7 @@ OUTPUT {OutputScheduleColumnList};
         ArgumentNullException.ThrowIfNull(dispatch);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 DECLARE @DispatchStarted bit = 0;
 UPDATE {this.schedulesTable}
 SET LeaseExpiresAt = @LeaseExpiresAt,
@@ -770,7 +726,7 @@ SELECT @DispatchStarted;
         Add(command, "@LeaseId", dispatch.LeaseId);
         Add(command, "@StartedAt", dispatch.StartedAt);
         Add(command, "@LeaseExpiresAt", dispatch.LeaseExpiresAt);
-        return Convert.ToBoolean(await command.ExecuteScalarAsync(cancellationToken));
+        return Convert.ToBoolean(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken));
     }
 
     public async Task CompleteClaim(
@@ -790,7 +746,7 @@ SELECT @DispatchStarted;
 
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SET XACT_ABORT ON;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 BEGIN TRANSACTION;
@@ -899,7 +855,7 @@ COMMIT;
         Add(command, "@MaximumRetainedOccurrences", completion.MaximumRetainedOccurrences);
         Add(command, "@MaximumRetainedOccurrencePayloadBytes", completion.MaximumRetainedOccurrencePayloadBytes);
         AddOccurrenceParameters(command, completion.Occurrence, serializedMessages);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task ReleaseClaim(
@@ -909,7 +865,7 @@ COMMIT;
         ArgumentNullException.ThrowIfNull(release);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 UPDATE {this.schedulesTable}
 SET LeaseId = NULL, LeaseExpiresAt = NULL, DispatchStarted = 0
 WHERE PersistenceScope = @PersistenceScope
@@ -920,7 +876,7 @@ WHERE PersistenceScope = @PersistenceScope
         AddScope(command, release.WorkSystemName);
         Add(command, "@ScheduleId", release.ScheduleId.Value);
         Add(command, "@LeaseId", release.LeaseId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<IReadOnlyList<WorkScheduleOccurrence>> ListOccurrences(
@@ -930,7 +886,7 @@ WHERE PersistenceScope = @PersistenceScope
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 ;WITH OrderedOccurrences AS
 (
     SELECT TOP (@Take)
@@ -963,7 +919,7 @@ ORDER BY AttemptedAt DESC, OccurrenceId;
         Add(command, "@MaximumPayloadBytes", request.MaximumPayloadBytes);
         Add(command, "@Now", DateTimeOffset.UtcNow);
         var occurrences = new List<WorkScheduleOccurrence>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             occurrences.Add(ReadOccurrence(reader));
@@ -979,7 +935,7 @@ ORDER BY AttemptedAt DESC, OccurrenceId;
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SET XACT_ABORT ON;
 BEGIN TRANSACTION;
 
@@ -1017,7 +973,7 @@ SELECT @DeletedOccurrenceCount;
         AddScope(command, request.WorkSystemName);
         Add(command, "@MaximumCount", request.MaximumCount);
         Add(command, "@ExpiresBefore", request.ExpiresBefore);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+        return Convert.ToInt32(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken));
     }
 
     public async Task<int> DeleteExpiredSchedules(
@@ -1027,7 +983,7 @@ SELECT @DeletedOccurrenceCount;
         ArgumentNullException.ThrowIfNull(request);
         await using var connection = await this.Open(cancellationToken);
         await using var command = connection.CreateCommand();
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 SET XACT_ABORT ON;
 BEGIN TRANSACTION;
 
@@ -1072,7 +1028,7 @@ SELECT @DeletedScheduleCount;
         AddScope(command, request.WorkSystemName);
         Add(command, "@MaximumCount", request.MaximumCount);
         Add(command, "@FinalizedBefore", request.FinalizedBefore);
-        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
+        return Convert.ToInt32(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken));
     }
 
     private async Task<SqlConnection> Open(CancellationToken cancellationToken)

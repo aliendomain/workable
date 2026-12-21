@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { WorkerReview, type ReviewAction } from "./worker-review";
 import { Badge } from "@/components/ui/badge";
 import {
   Breadcrumb,
@@ -870,7 +871,7 @@ export function WorkerConsoleView({
     title?: string;
     tone: FeedbackTone;
   }>();
-  const [pendingAction, setPendingAction] = useState<WorkAction | null>(null);
+  const [pendingAction, setPendingAction] = useState<WorkAction | ReviewAction | null>(null);
   const [actionRefreshToken, setActionRefreshToken] = useState(0);
   const [manualRefreshToken, setManualRefreshToken] = useState(0);
   const [realtimeSubscriptionResetToken, setRealtimeSubscriptionResetToken] = useState(0);
@@ -1826,7 +1827,7 @@ export function WorkerConsoleView({
     workerId,
   ]);
 
-  const executeAction = async (action: WorkAction) => {
+  const executeAction = async (action: WorkAction | ReviewAction, description?: string) => {
     const current = worker;
     if (!current) {
       return;
@@ -1839,7 +1840,7 @@ export function WorkerConsoleView({
         `workers/${current.id.value}/actions/${action.toLowerCase()}`,
         {
           method: "POST",
-          body: JSON.stringify({ revision: current.revision }),
+          body: JSON.stringify({ revision: current.revision, description }),
         }
       );
       const message = result.messages?.map((message) => message.text).filter(Boolean).join(" ") ||
@@ -1852,7 +1853,7 @@ export function WorkerConsoleView({
         message,
         tone: result.status === "Accepted" ? "success" : "warning",
       });
-      if (result.status === "Conflict" || shouldRefreshWorkerOverviewAfterAction) {
+      if (result.status === "Conflict" || description || shouldRefreshWorkerOverviewAfterAction) {
         setActionRefreshToken((value) => value + 1);
         setRealtimeSubscriptionResetToken((value) => value + 1);
       }
@@ -2295,6 +2296,13 @@ export function WorkerConsoleView({
               >
                 <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                   <MetadataItem label="Created on" value={formatDateTime(worker.createdAt)} />
+                  {landing && <WorkerReview
+                    key={landing.worker.suspension?.id ?? worker.id.value}
+                    worker={landing.worker}
+                    connection={connection}
+                    busy={pendingAction !== null || workerActionRefreshInProgress}
+                    decide={executeAction}
+                  />}
                   <MetadataItem label="Created by" value={getWorkerCreatedByLabel(worker)} />
                   <MetadataItem
                     label="Definition"

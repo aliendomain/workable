@@ -406,7 +406,8 @@ internal sealed class WorkSystemCatalog : IWorkCatalog
     private void LogShadowedOperateConstraints(RegisteredWork registeredWork)
     {
         var shadowedGroups = registeredWork.OperateAuthorization.Grants
-            .Where(grant => grant.HasConstraints && grant.Groups.Count > 0)
+            .Where(grant => grant.HasConstraints && grant.Groups.Count > 0 &&
+                (grant.Permissions & WorkOperationPermissions.Operate) != 0)
             .SelectMany(grant => grant.Groups)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(group => new
@@ -438,7 +439,7 @@ internal sealed class WorkSystemCatalog : IWorkCatalog
             return $"{entry.Group} ({string.Join(", ", grants)})";
         });
         this.authorizationLogger.LogWarning(
-            "Work '{WorkName}' configures constrained operate requirements for groups that already receive unconditional system-level operate access: {ShadowedGroups}. Those work-level constraints will never restrict callers in those groups.",
+            "Work '{WorkName}' configures constrained operate requirements for groups that already receive unconditional system-level operate access: {ShadowedGroups}. Ordinary operations bypass those constraints. Approval, rejection and resolution still require matching grants and constraints.",
             registeredWork.Definition.Name,
             string.Join(", ", descriptions));
     }

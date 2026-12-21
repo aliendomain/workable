@@ -84,5 +84,5 @@ var outcome = await system.Workers.Reconfigure(
 ## Related Interactions
 
 - [Retention And Failure](interactions.md#retention-and-failure): failed and interrupted workers are not final and are not automatically purged by final-worker retention.
-- Workflow runs retain child completion receipts before allowing automatic retention to purge completed child workers, so aggressive worker retention does not break later joins or workflow status views.
+- Workflow runs retain child completion receipts before allowing automatic retention to purge completed child workers, so aggressive worker retention does not break later joins or workflow status views. Automatic retention also waits while this host holds the child's durable queue lease. If queue cleanup is delayed, the completed child can stay visible beyond its purge interval. This lets the parent check for remaining durable children after cleanup.
 - [System Settings](system-settings.md): system-wide limits include admission capacity for non-final workers and a retained final-worker cap.

@@ -5,10 +5,10 @@ namespace Workable.SqlServer;
 
 public static class WorkableSqlServerSchema
 {
-    private const int SchemaVersion = 4;
+    private const int SchemaVersion = 6;
     private const int WorkflowSchemaVersion = 4;
     private const int ExecutionDiagnosticsSchemaVersion = 7;
-    private const int SchedulingSchemaVersion = 2;
+    private const int SchedulingSchemaVersion = 3;
     private const string QueueDurabilityComponent = "QueueDurability";
     private const string WorkflowPersistenceComponent = "WorkflowPersistence";
     private const string ExecutionDiagnosticsComponent = "ExecutionDiagnostics";
@@ -504,12 +504,50 @@ BEGIN
     EXEC(N'CREATE INDEX IX_WorkableWorkflowRuns_Recovery ON {dynamicWorkflowRunsTable} (PersistenceScope, Status, CreatedAt, RunId);');
 END
 """,
+            CreateWorkerLifecycleBatch(schema, escapedSchemaName),
+            .. CreateApprovalRetentionBatches(schema, escapedSchemaName),
             CreateVersionUpsertBatch(versionTable, "QueueDurability", SchemaVersion),
             CreateVersionUpsertBatch(versionTable, "WorkflowPersistence", WorkflowSchemaVersion),
             CreateVersionUpsertBatch(versionTable, "ExecutionDiagnostics", ExecutionDiagnosticsSchemaVersion),
             CreateVersionUpsertBatch(versionTable, SchedulingComponent, SchedulingSchemaVersion),
         ];
     }
+
+    private static string[] CreateApprovalRetentionBatches(string schema, string escapedSchemaName)
+        => [
+            $"""
+IF COL_LENGTH(N'{escapedSchemaName}.WorkApprovalHistory', N'RetainUntil') IS NULL
+    ALTER TABLE {schema}.[WorkApprovalHistory] ADD RetainUntil datetimeoffset NULL;
+""",
+            $"""
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'{escapedSchemaName}.WorkApprovalHistory')
+    AND name = N'IX_WorkApprovalHistory_Retention')
+    CREATE INDEX IX_WorkApprovalHistory_Retention ON {schema}.[WorkApprovalHistory](WorkSystemName, RetainUntil)
+        WHERE RetainUntil IS NOT NULL;
+""",
+        ];
+
+    private static string CreateWorkerLifecycleBatch(string schema, string escapedSchemaName) => $"""
+IF OBJECT_ID(N'{escapedSchemaName}.WorkRecovery', N'U') IS NULL
+BEGIN
+    CREATE TABLE {schema}.[WorkRecovery] (
+        WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
+        Generation bigint NOT NULL,
+        RecoveryJson nvarchar(max) NOT NULL
+    );
+END
+IF OBJECT_ID(N'{escapedSchemaName}.WorkApprovalHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE {schema}.[WorkApprovalHistory] (
+        RequestId uniqueidentifier NOT NULL PRIMARY KEY,
+        WorkSystemName nvarchar(256) NOT NULL,
+        WorkerId uniqueidentifier NOT NULL,
+        DecidedAt datetimeoffset NOT NULL,
+        DecisionJson nvarchar(max) NOT NULL
+    );
+    CREATE INDEX IX_WorkApprovalHistory_Worker ON {schema}.[WorkApprovalHistory](WorkSystemName, WorkerId, DecidedAt);
+END
+""";
 
     private static IReadOnlyList<string> CreateSchedulingVersion1Batches(
         string escapedSchemaName,
@@ -653,18 +691,7 @@ BEGIN
     EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_ActiveDefinition ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, Status, DefinitionName, ScheduleId);');
 END
 """,
-            $"""
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes indexes
-    INNER JOIN sys.tables tables ON tables.object_id = indexes.object_id
-    INNER JOIN sys.schemas schemas ON schemas.schema_id = tables.schema_id
-    WHERE schemas.name = N'{escapedSchemaName}'
-      AND tables.name = N'WorkSchedules'
-      AND indexes.name = N'IX_WorkableWorkSchedules_RetainedCreator')
-BEGIN
-    EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes);');
-END
-""",
+            CreateSchedulingQuotaIndexBatch(dynamicSchedulesTable),
             $"""
 IF NOT EXISTS (
     SELECT 1 FROM sys.indexes indexes
@@ -721,6 +748,28 @@ BEGIN
 END
 """,
         ];
+
+    private static string QuotaIndexCoverage(string objectId)
+        => $"""
+SELECT COUNT(*) FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+WHERE i.object_id = {objectId}
+  AND i.name = N'IX_WorkableWorkSchedules_RetainedCreator'
+  AND ic.is_included_column = 1
+  AND COL_NAME(ic.object_id, ic.column_id) IN (N'PayloadSizeBytes', N'Status', N'DefinitionName')
+""";
+
+    private static string CreateSchedulingQuotaIndexBatch(string dynamicSchedulesTable)
+    {
+        var objectId = $"OBJECT_ID(N'{dynamicSchedulesTable}')";
+        var create = $"CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON {dynamicSchedulesTable} (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes, Status, DefinitionName)";
+        return $"""
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = {objectId} AND name = N'IX_WorkableWorkSchedules_RetainedCreator')
+    EXEC(N'{create};');
+ELSE IF ({QuotaIndexCoverage(objectId)}) <> 3
+    EXEC(N'{create} WITH (DROP_EXISTING = ON);');
+""";
+    }
 
     private static IReadOnlyList<string> CreateQueueDurabilityVersion4Batches(
         string escapedSchemaName,
@@ -1081,6 +1130,8 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
         var schema = QuoteIdentifier(schemaName);
         var availableMigrations = new[]
         {
+            new SchemaMigration(QueueDurabilityComponent, 5, 6, CreateApprovalRetentionBatches(schema, escapedSchemaName)),
+            new SchemaMigration(QueueDurabilityComponent, 4, 5, [CreateWorkerLifecycleBatch(schema, escapedSchemaName)]),
             new SchemaMigration(
                 QueueDurabilityComponent,
                 FromVersion: 3,
@@ -1119,6 +1170,11 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
                 CreateSchedulingVersion2Batches(
                     escapedSchemaName,
                     EscapeLiteral($"{schema}.[WorkSchedules]"))),
+            new SchemaMigration(
+                SchedulingComponent,
+                FromVersion: 2,
+                ToVersion: 3,
+                [CreateSchedulingQuotaIndexBatch(EscapeLiteral($"{schema}.[WorkSchedules]"))]),
         };
         var currentVersions = new[]
         {
@@ -1188,6 +1244,8 @@ WHERE schemas.name = @SchemaName
       N'SchemaVersion',
       N'WorkEntries',
       N'WorkQueueEntries',
+      N'WorkRecovery',
+      N'WorkApprovalHistory',
       N'WorkflowRuns',
       N'WorkIterationDiagnostics',
       N'WorkIterationDiagnosticLogs',
@@ -1333,6 +1391,15 @@ WHERE schemas.name = @SchemaName AND tables.name = N'SchemaVersion';
         foreach (var column in requiredColumns.Where(column => !existingColumns.Contains(column)))
         {
             missing.Add($"{schemaName}.WorkEntries.{column}");
+        }
+
+        foreach (var table in new[] { "WorkRecovery", "WorkApprovalHistory" })
+        {
+            var columns = await ReadExistingColumns(connection, schemaName, table, cancellationToken);
+            string[] required = table == "WorkRecovery"
+                ? ["WorkerId", "Generation", "RecoveryJson"]
+                : ["RequestId", "WorkerId", "WorkSystemName", "DecidedAt", "DecisionJson", "RetainUntil"];
+            missing.AddRange(required.Except(columns).Select(column => $"{schemaName}.{table}.{column}"));
         }
 
         var existingQueueColumns = await ReadExistingColumns(connection, schemaName, "WorkQueueEntries", cancellationToken);
@@ -1665,6 +1732,12 @@ WHERE schemas.name = @SchemaName AND tables.name = @Name;
         {
             var existingIndexes = await ReadExistingIndexes(connection, schemaName, table, cancellationToken);
             missing.AddRange(indexes.Where(index => !existingIndexes.Contains(index)));
+        }
+
+        if (await Scalar<int>(connection, QuotaIndexCoverage("OBJECT_ID(QUOTENAME(@SchemaName) + N'.[WorkSchedules]')"),
+            schemaName, cancellationToken) != 3)
+        {
+            missing.Add("IX_WorkableWorkSchedules_RetainedCreator INCLUDE (PayloadSizeBytes, Status, DefinitionName)");
         }
 
         if (!missing.Any(item => item.StartsWith($"{schemaName}.SchemaVersion", StringComparison.Ordinal)))

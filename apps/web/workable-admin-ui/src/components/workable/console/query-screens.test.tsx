@@ -95,6 +95,8 @@ test("worker action helpers cover state action menus and startability", () => {
   assert.deepEqual(getWorkerActions("Paused"), ["Start", "Cancel"]);
   assert.deepEqual(getWorkerActions("Failed"), ["Start", "Cancel"]);
   assert.deepEqual(getWorkerActions("Running"), ["Pause", "Cancel"]);
+  assert.deepEqual(getWorkerActions("Suspended"), ["Cancel"]);
+  assert.equal(isStartableWorker("Suspended"), false);
   assert.deepEqual(getWorkerActions("Waiting"), ["Pause", "Push", "Cancel"]);
   assert.deepEqual(getWorkerActions("Retrying"), ["Pause", "Push", "Cancel"]);
   assert.deepEqual(getWorkerActions("Interrupted"), ["Cancel"]);

@@ -268,6 +268,7 @@ const states: WorkerState[] = [
   "Retrying",
   "Pausing",
   "Paused",
+  "Suspended",
   "Interrupting",
   "Interrupted",
   "Canceling",

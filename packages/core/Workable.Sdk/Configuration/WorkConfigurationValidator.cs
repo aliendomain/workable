@@ -26,6 +26,25 @@ internal static class WorkConfigurationValidator
         ValidateLogging(configuration.Logging, messages);
         ValidateExecutionDiagnostics(configuration.ExecutionDiagnostics, messages);
         ValidateRetention(configuration.Retention, messages);
+        var policy = configuration.Lifecycle;
+        if (policy.IsEnabled && !configuration.Coordination.Durability.IsEnabled)
+        {
+            messages.Add(WorkMessage.Error("workable.lifecycle.durability_required",
+                "Checkpoints, suspension and approvals require durable queueing.", "configuration.lifecycle"));
+        }
+
+        if (policy.Checkpoints && configuration.Recurrence.IsEnabled)
+        {
+            messages.Add(WorkMessage.Error("workable.lifecycle.recurring_checkpoint",
+                "Recurring workers cannot enable checkpoints.", "configuration.lifecycle.checkpoints"));
+        }
+
+        if (policy.Version < 1 || policy.ApprovalLifetime is { } lifetime && (lifetime <= TimeSpan.Zero || lifetime > TimeSpan.FromDays(3650)))
+        {
+            messages.Add(WorkMessage.Error("workable.lifecycle.invalid_policy",
+                "Use a positive version and an approval lifetime above zero and at most 3650 days.", "configuration.lifecycle"));
+        }
+
         ValidateCoordination(configuration.Coordination, configuration.Recurrence, messages);
         ValidateInvocation(configuration.Invocation, messages);
         ValidateChildExecution(configuration.ChildExecution, messages);

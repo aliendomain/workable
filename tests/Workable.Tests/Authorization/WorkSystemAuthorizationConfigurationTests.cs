@@ -824,7 +824,14 @@ public sealed class WorkSystemAuthorizationConfigurationTests
                     configure: null,
                     authorize: authorize => authorize.AllowOperateToGroups(
                         ["operate.all", "work.admin"],
-                        operate => operate.WhenOperatingRequire(_ => false))))
+                        operate => operate.WhenOperatingRequire(_ => false)))
+                .AddWork(
+                    PausedDefinition("constrained.review"),
+                    SuccessfulWork,
+                    configure: null,
+                    authorize: authorize => authorize.AllowOperationsToGroups(
+                        ["work.admin"], WorkOperationPermissions.Approve,
+                        operate => operate.WhenWorkerActionsRequire(_ => false))))
             .BuildServiceProvider();
 
         _ = provider.GetRequiredService<IWorkSystem>();

@@ -1,5 +1,9 @@
 This is the Workable admin UI.
 
+## Review a worker
+
+Filter **Workers** by **Suspended** and open the worker. Review the proposed operation and deadline. Enter a reason to approve or reject, or answer an input request with **Resolve**. **View approval history** lists retained, potentially redacted decisions visible to your session. A visible button does not confer permission. The server checks the specific action and worker. A permission error leaves the review pending. The history shows the expiry when finite and flags decisions whose details were omitted after a redaction error. The worker panel also shows the last checkpoint time. See [durable worker lifecycle](../../../docs/guides/configuration/worker-lifecycle.md).
+
 ## Getting Started
 
 From `apps/web/workable-admin-ui`, install dependencies and run the development server:

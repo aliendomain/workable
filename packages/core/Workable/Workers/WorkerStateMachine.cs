@@ -47,6 +47,7 @@ internal static class WorkerStateMachine
             WorkerState.Pausing => new(WorkerState.Paused, WorkCompletionStatus.Paused),
             WorkerState.Interrupting => new(WorkerState.Interrupted, WorkCompletionStatus.Interrupted),
             WorkerState.Canceling => new(WorkerState.Canceled, WorkCompletionStatus.Canceled),
+            WorkerState.Suspended => new(WorkerState.Suspended, WorkCompletionStatus.Suspended),
             WorkerState.Running when hasErrors => new(WorkerState.Failed, WorkCompletionStatus.Failed),
             WorkerState.Running => new(WorkerState.Completed, WorkCompletionStatus.Completed),
             WorkerState.Interrupted => new(WorkerState.Interrupted, WorkCompletionStatus.Interrupted),
@@ -77,6 +78,7 @@ internal static class WorkerStateMachine
     public static WorkCompletionStatus CompletionStatusFor(WorkerState state)
         => state switch
         {
+            WorkerState.Suspended => WorkCompletionStatus.Suspended,
             WorkerState.Paused => WorkCompletionStatus.Paused,
             WorkerState.Interrupted => WorkCompletionStatus.Interrupted,
             WorkerState.Canceled => WorkCompletionStatus.Canceled,

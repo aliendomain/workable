@@ -180,6 +180,7 @@ public static class WorkableSqlServerServiceCollectionExtensions
         {
             ClaimBatchSize = options.ClaimBatchSize,
             RecentClaimSampleCapacity = options.RecentClaimSampleCapacity,
+            ApprovalHistory = options.ApprovalHistory,
         });
         services.AddSingleton<WorkableSqlServerQueueDurabilityStore>();
         services.AddSingleton<IWorkPersistenceStore>(services => services.GetRequiredService<WorkableSqlServerQueueDurabilityStore>());

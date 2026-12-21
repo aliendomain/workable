@@ -379,6 +379,9 @@ public sealed class WorkAuthorizationEvaluatorShould
     [InlineData(WorkAction.Cancel, WorkOperationPermissions.Cancel)]
     [InlineData(WorkAction.Push, WorkOperationPermissions.Push)]
     [InlineData(WorkAction.Purge, WorkOperationPermissions.Purge)]
+    [InlineData(WorkAction.Approve, WorkOperationPermissions.Approve)]
+    [InlineData(WorkAction.Reject, WorkOperationPermissions.Reject)]
+    [InlineData(WorkAction.Resolve, WorkOperationPermissions.Resolve)]
     public void MapEveryWorkerActionToItsExactOperationPermission(
         WorkAction action,
         WorkOperationPermissions permission)

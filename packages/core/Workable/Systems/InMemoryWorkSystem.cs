@@ -479,7 +479,12 @@ internal sealed class InMemoryWorkSystem :
                 hasWorkflows,
                 hasWorkflows,
                 hasWorkflows,
-                hasWorkflows);
+                hasWorkflows)
+            {
+                CanApproveWorker = hasWork && requestContext.IsAuthenticated,
+                CanRejectWorker = hasWork && requestContext.IsAuthenticated,
+                CanResolveWorker = hasWork && requestContext.IsAuthenticated,
+            };
         }
 
         var groups = await this.groupResolver.GetGroups(requestContext, this.Name, cancellationToken);
@@ -509,7 +514,12 @@ internal sealed class InMemoryWorkSystem :
             CanOperateWorkflow(WorkOperationPermissions.Queue),
             CanOperateWorkflow(WorkOperationPermissions.Start),
             CanOperateWorkflow(WorkOperationPermissions.Pause),
-            CanOperateWorkflow(WorkOperationPermissions.Cancel));
+            CanOperateWorkflow(WorkOperationPermissions.Cancel))
+        {
+            CanApproveWorker = isKnownAuthenticatedActor && authorization.HasOperationAccess(WorkOperationPermissions.Approve),
+            CanRejectWorker = isKnownAuthenticatedActor && authorization.HasOperationAccess(WorkOperationPermissions.Reject),
+            CanResolveWorker = isKnownAuthenticatedActor && authorization.HasOperationAccess(WorkOperationPermissions.Resolve),
+        };
     }
 
     public ValueTask<IWorkSystemSession> CreateSession(

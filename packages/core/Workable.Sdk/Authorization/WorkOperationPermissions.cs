@@ -10,6 +10,12 @@ public enum WorkOperationPermissions
     /// No operations are allowed.
     /// </summary>
     None = 0,
+    /// <summary>Resolve a pending suspension.</summary>
+    Resolve = 1 << 10,
+    /// <summary>Reject a pending approval.</summary>
+    Reject = 1 << 9,
+    /// <summary>Approve a pending approval.</summary>
+    Approve = 1 << 8,
 
     /// <summary>
     /// Allows queueing new workers for the definition.
@@ -52,7 +58,7 @@ public enum WorkOperationPermissions
     ReconfigureDefinition = 1 << 7,
 
     /// <summary>
-    /// Allows all worker actions except reconfiguration.
+    /// Allows ordinary worker controls. Decisions require explicit grants.
     /// </summary>
     WorkerActions = Start | Pause | Cancel | Push | Purge,
 
@@ -62,7 +68,7 @@ public enum WorkOperationPermissions
     Reconfigure = ReconfigureWorker | ReconfigureDefinition,
 
     /// <summary>
-    /// Allows queueing, worker and schedule actions, and both reconfiguration surfaces.
+    /// Allows queueing, ordinary worker and schedule actions, and both reconfiguration surfaces.
     /// </summary>
     Operate = Queue | WorkerActions | Reconfigure,
 }

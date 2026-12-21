@@ -142,7 +142,13 @@ var outcome = await system.Workers.Reconfigure(
 
 ## Operational Notes
 
+SQL Server applies required session settings within each persistence command. A durable enqueue in a caller-owned transaction preserves the caller’s session options. The caller remains responsible for commit or rollback and any settings its own SQL needs. See [SQL command compilation](../../../packages/extensions/sqlserver/README.md#sql-command-compilation-and-reader-behavior).
+
 The durable queue reader is signal-first. When this process accepts durable work without a caller-owned transaction, it wakes its local reader and drains the database queue until empty. After committing a caller-owned transaction, call `NotifyDurableWorkAvailable()` on that system session's queue to provide the same prompt local wake-up. SQL Server durable enqueues are microbatched, and each reader drain claims configurable batches of up to 7,500 rows by default, so a long durable backlog is pulled into memory batch-by-batch instead of one row at a time.
+
+A provider can set `WorkQueueDurabilityEntry.ReadyQueueDrained` on the final returned entry when it has verified that no other ready work was visible for this system. The default is `false`, which preserves the extra probe for custom stores. A partial batch can reflect contention or capacity limits. For unrestricted claims SQL Server reads at most one extra candidate from the ready index in definition, creation time and worker ID order. The extra worker stays unleased. Seeing one keeps the reader draining and saves a second search. Otherwise SQL Server checks for remaining visible work after leasing before reporting exhaustion. The persistent concurrency path keeps probing. The lookahead leaves the configured batch size, lease ownership and capacity limits unchanged.
+
+The reader coalesces local notifications. A notification arriving during a claim is consumed only if the provider reported exhaustion and all identified workers were accepted in that batch. Explicit notifications, unmatched IDs and overflow of the 1,024-ID tracking bound preserve a wake-up. A failed acceptance cannot acknowledge the batch.
 
 Polling remains as the cross-process and missed-notification fallback. If another process enqueues work, or if the caller commits without notifying the local reader, readers discover the row on the fallback polling interval. Waiting on an accepted worker handle issues one immediate reader notification but does not shorten the configured polling interval. The default fallback polling interval is five seconds and the minimum is one second.
 
@@ -239,7 +245,7 @@ Calling `WorkAction.Cancel` is an explicit final decision. A canceled worker rea
 
 Stopping a Workable system interrupts active work instead. Queued, running, waiting, and retrying workers move through `Interrupting` or `Interrupted`, record `WorkCompletionStatus.Interrupted`, and publish `worker.interrupted`. `Interrupted` is not final, so durable rows are not deleted. If the process stops before the work later completes or is explicitly canceled, another runtime can replay the row after its lease expires.
 
-Pausing a durable worker, including pausing while queued, changes only the in-memory worker state. The durable row remains replayable, so a later replay materializes the worker in the queued state instead of restoring the paused state.
+SQL Server and other lifecycle-aware providers restore paused workers as paused. Lifecycle stores enforcing execution limits should keep a live `Pausing` worker's reservation until the executor exits. On lease handoff, claim ownership of a saved pause, suspension or terminal cleanup independently of execution capacity. Reserve capacity before resuming execution. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
 
 Executor code receives the normal `CancellationToken` for cooperative shutdown, and can distinguish interruption from API cancellation through `IWorkExecutionContext.IsInterrupted` and `IWorkExecutionContext.InterruptionReason`:
 
@@ -271,7 +277,7 @@ Failed durable work is also retained. A failed row remains available for inspect
 
 SQL Server stores durable payloads and idempotency reservations in `workable.WorkEntries`, while queue-control state lives in the thinner `workable.WorkQueueEntries` table. Together they can represent queueing only, idempotency only, or both:
 
-- `WorkQueueEntries.Disposition = 'Ready'` means the durable queue reader can claim the worker for execution.
+- `WorkQueueEntries.Disposition = 'Ready'` means a reader can claim the worker and check its recovery record before deciding whether it can execute.
 - `WorkQueueEntries.Disposition = 'Failed'` means the worker is retained for control-plane recovery. A runtime claims and restores it in the `Failed` state without starting it automatically.
 - `WorkEntries.HasIdempotencyReservation = 1` means the row participates in duplicate-subject rejection.
 

@@ -156,6 +156,8 @@ Action tools are enabled by default, but each caller sees an action tool only wh
 - `workable_pause_worker`: pause a queued, running, waiting, or retrying worker.
 - `workable_cancel_worker`: permanently stop a non-final worker.
 - `workable_push_worker`: skip the current recurrence wait and begin the next iteration immediately.
+- `workable_approve_worker`, `workable_reject_worker` and `workable_resolve_worker` act on an individual pending request using `workerId`, `revision` and a required `description`. Grant these to authorized reviewers only. A model with the reviewer's credentials can exercise those rights.
+- `workable_get_approval_history` accepts a `workerId` and returns unexpired decisions visible to that session, including any history redaction. A decision tool requires a matching grant on at least one definition for discovery and a matching grant on the target for invocation when authorization is enabled. The response may contain the submitted input. See [worker approvals](../guides/configuration/worker-lifecycle.md).
 - `workable_purge_worker`: permanently remove a completed or canceled worker from memory.
 - `workable_reconfigure_work_definition`: change a work definition's default worker options and/or default runtime configuration for future queued workers.
 - `workable_start_workflow`: create a new run for a registered workflow name, optionally with workflow input and wait-for-completion behavior.

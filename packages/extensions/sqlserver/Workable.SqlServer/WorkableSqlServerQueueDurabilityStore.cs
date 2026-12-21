@@ -8,19 +8,8 @@ using Microsoft.Data.SqlClient;
 
 namespace Workable.SqlServer;
 
-internal sealed class WorkableSqlServerQueueDurabilityStore : IWorkPersistenceStore
+internal sealed partial class WorkableSqlServerQueueDurabilityStore : IWorkPersistenceStore, IWorkLifecycleStore
 {
-    private const string RequiredDmlSetOptions = """
-SET ANSI_NULLS ON;
-SET QUOTED_IDENTIFIER ON;
-SET ANSI_PADDING ON;
-SET ANSI_WARNINGS ON;
-SET ARITHABORT ON;
-SET CONCAT_NULL_YIELDS_NULL ON;
-SET NUMERIC_ROUNDABORT OFF;
-
-""";
-
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         Converters =
@@ -117,17 +106,7 @@ SET NUMERIC_ROUNDABORT OFF;
                 {
                     await connection.OpenAsync(cancellationToken);
                     var transaction = await connection.BeginTransactionAsync(cancellationToken);
-                    try
-                    {
-                        await ApplyRequiredDmlSetOptions(connection, transaction, cancellationToken);
-                        return (IWorkflowPersistenceTransaction)new WorkableSqlServerWorkflowPersistenceTransaction(connection, transaction);
-                    }
-                    catch
-                    {
-                        await transaction.DisposeAsync();
-                        await connection.DisposeAsync();
-                        throw;
-                    }
+                    return (IWorkflowPersistenceTransaction)new WorkableSqlServerWorkflowPersistenceTransaction(connection, transaction);
                 }
                 catch
                 {
@@ -147,7 +126,7 @@ SET NUMERIC_ROUNDABORT OFF;
                 await using var connection = new SqlConnection(options.ConnectionString);
                 await connection.OpenAsync(cancellationToken);
                 await using var command = connection.CreateCommand();
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 SELECT WorkSystemName,
        RunId,
        DefinitionId,
@@ -172,7 +151,7 @@ ORDER BY CreatedAt, RunId;
                 Add(command, "@PersistenceScope", request.PersistenceScope);
 
                 var runs = new List<WorkflowRunPersistenceRecord>();
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     runs.Add(new WorkflowRunPersistenceRecord(
@@ -221,11 +200,7 @@ ORDER BY CreatedAt, RunId;
         var (connection, sqlTransaction) = GetSqlServerTransaction(transaction);
         await ExecuteWithStoreUnavailableHandling(
             "persisting a workflow run",
-            async () =>
-            {
-                await ApplyRequiredDmlSetOptions(connection, sqlTransaction, cancellationToken);
-                await this.UpsertWorkflowRunCore(run, connection, sqlTransaction, cancellationToken);
-            });
+            () => this.UpsertWorkflowRunCore(run, connection, sqlTransaction, cancellationToken));
     }
 
     public Task DeleteWorkflowRun(
@@ -244,11 +219,7 @@ ORDER BY CreatedAt, RunId;
         var (connection, sqlTransaction) = GetSqlServerTransaction(transaction);
         await ExecuteWithStoreUnavailableHandling(
             "deleting a workflow run",
-            async () =>
-            {
-                await ApplyRequiredDmlSetOptions(connection, sqlTransaction, cancellationToken);
-                await this.DeleteWorkflowRunCore(request, connection, sqlTransaction, cancellationToken);
-            });
+            () => this.DeleteWorkflowRunCore(request, connection, sqlTransaction, cancellationToken));
     }
 
     public Task<bool> DurableWorkerExists(
@@ -261,13 +232,13 @@ ORDER BY CreatedAt, RunId;
                 await using var connection = new SqlConnection(options.ConnectionString);
                 await connection.OpenAsync(cancellationToken);
                 await using var command = connection.CreateCommand();
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 SELECT COUNT(*)
 FROM {this.entriesTable}
 WHERE WorkerId = @WorkerId;
 """;
                 Add(command, "@WorkerId", workerId.Value);
-                return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken)) > 0;
+                return Convert.ToInt32(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken)) > 0;
             });
 
     public Task<IReadOnlySet<WorkerId>> DurableWorkersExist(
@@ -287,7 +258,7 @@ WHERE WorkerId = @WorkerId;
                 await using var connection = new SqlConnection(options.ConnectionString);
                 await connection.OpenAsync(cancellationToken);
                 await using var command = connection.CreateCommand();
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 SELECT queue.WorkerId
 FROM {this.entriesTable} queue
 INNER JOIN OPENJSON(@WorkerIdsJson)
@@ -297,7 +268,7 @@ WITH (WorkerId uniqueidentifier '$') requested
                 Add(command, "@WorkerIdsJson", Serialize(workerIds.Select(static workerId => workerId.Value)));
 
                 var existing = new HashSet<WorkerId>();
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     existing.Add(new WorkerId(reader.GetGuid(0)));
@@ -313,11 +284,7 @@ WITH (WorkerId uniqueidentifier '$') requested
         {
             await ExecuteWithStoreUnavailableHandling(
                 "enqueueing durable work",
-                async () =>
-                {
-                    await ApplyRequiredDmlSetOptions(existingConnection!, existingTransaction!, cancellationToken);
-                    await Insert(request, existingConnection!, existingTransaction!, cancellationToken);
-                });
+                () => Insert(request, existingConnection!, existingTransaction!, cancellationToken));
             return;
         }
 
@@ -503,11 +470,7 @@ WITH (WorkerId uniqueidentifier '$') requested
         {
             await ExecuteWithStoreUnavailableHandling(
                 "reserving persistence-backed idempotency",
-                async () =>
-                {
-                    await ApplyRequiredDmlSetOptions(existingConnection!, existingTransaction!, cancellationToken);
-                    await InsertIdempotencyReservation(request, existingConnection!, existingTransaction!, cancellationToken);
-                });
+                () => InsertIdempotencyReservation(request, existingConnection!, existingTransaction!, cancellationToken));
             return;
         }
 
@@ -544,7 +507,7 @@ WITH (WorkerId uniqueidentifier '$') requested
                 var leaseId = Guid.NewGuid().ToString("N");
                 var expiresAt = DateTimeOffset.UtcNow.Add(request.LeaseDuration);
                 await using var command = connection.CreateCommand();
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 DECLARE @Claimed TABLE
 (
     WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
@@ -555,6 +518,7 @@ DECLARE @Claimed TABLE
 DECLARE @LockResult int;
 DECLARE @Now datetimeoffset = SYSDATETIMEOFFSET();
 DECLARE @RequiresClaimLock bit = 0;
+DECLARE @HasMore bit = 0;
 
 SELECT @RequiresClaimLock = CASE
 	    WHEN EXISTS
@@ -574,15 +538,19 @@ IF @RequiresClaimLock = 0
 	BEGIN
 	    DECLARE @Ready TABLE
 	    (
-	        WorkerId uniqueidentifier NOT NULL PRIMARY KEY
+	        Position bigint NOT NULL PRIMARY KEY,
+	        WorkerId uniqueidentifier NOT NULL
 	    );
 
 	    -- Materialize candidates without update locks, then mutate through the primary key.
 	    -- Cleanup deletes primary-key rows before maintaining the ready index, so using the
 	    -- same lock order avoids claim/cleanup deadlocks. The update predicate rechecks
 	    -- eligibility in case another consumer leases a candidate between the two statements.
-	    INSERT INTO @Ready (WorkerId)
-	    SELECT TOP (@BatchSize) queue.WorkerId
+	    -- One extra ordered candidate tells the reader to keep draining. Never lease it.
+	    INSERT INTO @Ready (Position, WorkerId)
+	    SELECT TOP (CONVERT(bigint, @BatchSize) + 1)
+	        ROW_NUMBER() OVER (ORDER BY queue.DefinitionName, queue.CreatedAt, queue.WorkerId),
+	        queue.WorkerId
 	    FROM {this.queueTable} queue WITH (READPAST)
 	    WHERE queue.WorkSystemName = @WorkSystemName
 	      AND queue.Disposition = N'Ready'
@@ -590,15 +558,18 @@ IF @RequiresClaimLock = 0
 	      AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now)
 	    ORDER BY queue.DefinitionName, queue.CreatedAt, queue.WorkerId;
 
+	    SET @HasMore = CASE WHEN @@ROWCOUNT > @BatchSize THEN 1 ELSE 0 END;
+
 	    UPDATE queue
 	    SET LeaseId = @LeaseId,
 	        LeaseExpiresAt = @LeaseExpiresAt
 	    OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt
 	    INTO @Claimed
-	    FROM {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
-	    INNER JOIN @Ready ready
+	    FROM @Ready ready
+	    INNER LOOP JOIN {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	        ON ready.WorkerId = queue.WorkerId
-	    WHERE queue.Disposition = N'Ready'
+	    WHERE ready.Position <= @BatchSize
+	      AND queue.Disposition = N'Ready'
 	      AND queue.HasPersistentConcurrency = 0
 	      AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now);
 	END
@@ -620,8 +591,11 @@ IF @RequiresClaimLock = 0
 
 	;WITH candidates AS
 	    (
-	        SELECT queue.*
+	        SELECT queue.*,
+            CASE WHEN JSON_VALUE(saved.RecoveryJson, '$.state') IN
+                (N'Paused', N'Pausing', N'Suspended', N'Canceled', N'Completed') THEN 1 ELSE 0 END AS OwnershipOnly
 	        FROM {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK)
+            LEFT JOIN {this.Schema}.WorkRecovery saved ON saved.WorkerId = queue.WorkerId
 	        WHERE queue.WorkSystemName = @WorkSystemName
 	          AND queue.Disposition = N'Ready'
 	          AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now)
@@ -632,6 +606,7 @@ IF @RequiresClaimLock = 0
             ROW_NUMBER() OVER
             (
                 PARTITION BY
+                    candidates.OwnershipOnly,
                     candidates.WorkSystemName,
                     candidates.DefinitionName,
                     candidates.ConcurrencyScope,
@@ -671,9 +646,10 @@ ready AS
     (
 	        SELECT TOP (@BatchSize)
 	            ranked.WorkerId,
-	            ranked.HasPersistentConcurrency
+	            ranked.HasPersistentConcurrency,
+                ranked.OwnershipOnly
 	        FROM ranked
-	        WHERE ranked.HasPersistentConcurrency = 0
+	        WHERE ranked.HasPersistentConcurrency = 0 OR ranked.OwnershipOnly = 1
 	           OR
 	           (
 	               ranked.ConcurrencyMaximumCapacity > 0
@@ -685,6 +661,7 @@ ready AS
 	SET LeaseId = @LeaseId,
 	    LeaseExpiresAt = @LeaseExpiresAt,
 	    ConcurrencyBucket = CASE
+	        WHEN ready.OwnershipOnly = 1 THEN NULL
 	        WHEN ready.HasPersistentConcurrency = 1 THEN N'Executing'
 	        ELSE ConcurrencyBucket
 	    END
@@ -706,6 +683,28 @@ ready AS
     END CATCH;
 END;
 
+    -- Only the unrestricted path can establish exhaustion. A competing claim can
+    -- shorten the update, so recheck after leasing whenever exhaustion is possible.
+    DECLARE @Drained bit = 0;
+    IF @RequiresClaimLock = 0 AND @HasMore = 0 AND EXISTS (SELECT 1 FROM @Claimed)
+    BEGIN
+        IF NOT EXISTS
+        (
+            SELECT 1 FROM {this.queueTable} queue WITH (READPAST)
+            WHERE queue.WorkSystemName = @WorkSystemName
+              AND queue.Disposition = N'Ready'
+              AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now)
+        )
+            SET @Drained = 1;
+    END;
+
+    -- Queue deletion removes recovery before it deletes entry payloads.
+    -- Finish reading recovery before touching entries to preserve that lock order.
+    DECLARE @Recovered TABLE (WorkerId uniqueidentifier NOT NULL PRIMARY KEY, RecoveryJson nvarchar(max) NOT NULL);
+    INSERT @Recovered (WorkerId, RecoveryJson)
+    SELECT r.WorkerId, r.RecoveryJson
+    FROM @Claimed c INNER JOIN {this.Schema}.WorkRecovery r ON r.WorkerId = c.WorkerId;
+
 	-- Read queue-owned result fields from @Claimed instead of rejoining the queue table.
 	-- Cleanup locks queue rows before entry rows; a queue rejoin here could let the
 	-- result reader take entry locks first and complete the opposite lock-order cycle.
@@ -716,10 +715,15 @@ END;
 	       entries.ConfigurationJson,
 	       entries.OriginJson,
 	       entries.WorkflowProvenanceJson,
-	       claimed.CreatedAt
-	FROM @Claimed claimed
-	INNER JOIN {this.entriesTable} entries
-	    ON entries.WorkerId = claimed.WorkerId;
+	       claimed.CreatedAt,
+           recovery.RecoveryJson,
+           @Drained AS ReadyQueueDrained
+    FROM @Claimed claimed
+    LEFT JOIN @Recovered recovery ON recovery.WorkerId = claimed.WorkerId
+    -- Seek only this batch. A scan can take shared locks on unrelated rows
+    -- being removed concurrently by another completed batch.
+    INNER LOOP JOIN {this.entriesTable} entries WITH (FORCESEEK, INDEX(PK_WorkableWorkEntries))
+        ON entries.WorkerId = claimed.WorkerId;
 """;
                 Add(command, "@BatchSize", request.BatchSize);
                 Add(command, "@WorkSystemName", NormalizeWorkSystemName(request.WorkSystemName));
@@ -728,7 +732,7 @@ END;
                 Add(command, "@ClaimLockResource", $"WorkableQueueClaim:{NormalizeWorkSystemName(request.WorkSystemName)}");
 
                 var entries = new List<WorkQueueDurabilityEntry>();
-                await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                await using (var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken))
                 {
                     while (true)
                     {
@@ -751,6 +755,8 @@ END;
                             reader.GetFieldValue<DateTimeOffset>(7))
                         {
                             WorkflowProvenance = Deserialize<WorkflowProvenance>(reader, 6),
+                            Recovery = Deserialize<WorkRecovery>(reader, 8) ?? new WorkRecovery(),
+                            ReadyQueueDrained = reader.GetBoolean(9),
                         });
                     }
 
@@ -794,7 +800,7 @@ END;
                 var leaseId = Guid.NewGuid().ToString("N");
                 var expiresAt = DateTimeOffset.UtcNow.Add(request.LeaseDuration);
                 await using var command = connection.CreateCommand();
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 DECLARE @Claimed TABLE
 (
     WorkerId uniqueidentifier NOT NULL PRIMARY KEY
@@ -841,7 +847,7 @@ INNER JOIN {this.entriesTable} entries
                 Add(command, "@LeaseExpiresAt", expiresAt);
 
                 var entries = new List<WorkQueueDurabilityFailedEntry>();
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     var workerId = new WorkerId(reader.GetGuid(0));
@@ -886,7 +892,7 @@ INNER JOIN {this.entriesTable} entries
             return Task.CompletedTask;
         }
 
-        return ExecuteOwned(RequiredDmlSetOptions + $"""
+        return ExecuteOwned($"""
 DECLARE @SubmittedLeases TABLE
 (
     WorkerId uniqueidentifier NOT NULL,
@@ -930,7 +936,7 @@ WHERE renewed.WorkerId IS NULL;
             Add(command, "@LeasesJson", SerializeRenewalLeases(leases));
 
             var lostLeases = new List<WorkQueueDurabilityLease>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
                 var workerId = new WorkerId(reader.GetGuid(0));
@@ -969,7 +975,7 @@ WHERE renewed.WorkerId IS NULL;
             return Task.CompletedTask;
         }
 
-        return ExecuteOwned(RequiredDmlSetOptions + $"""
+        return ExecuteOwned($"""
 DECLARE @FailedWorkers TABLE
 (
     WorkerId uniqueidentifier NOT NULL,
@@ -1047,7 +1053,7 @@ WHERE submitted.LeaseId IS NOT NULL
             Add(command, "@WorkersJson", SerializeFailureRequests(workers));
 
             var lostLeases = new List<WorkQueueDurabilityLease>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
                 var workerId = new WorkerId(reader.GetGuid(0));
@@ -1074,7 +1080,7 @@ WHERE submitted.LeaseId IS NOT NULL
             return Task.CompletedTask;
         }
 
-        return ExecuteOwned(RequiredDmlSetOptions + $"""
+        return ExecuteOwned($"""
 DECLARE @CleanupWorkers TABLE
 (
     WorkerId uniqueidentifier NOT NULL,
@@ -1101,14 +1107,18 @@ WITH
 
 	    DELETE queue
 	    OUTPUT deleted.WorkerId, deleted.LeaseId INTO @DeletedQueueWorkers
-	    FROM {this.queueTable} queue
-	    INNER JOIN @CleanupWorkers workers
+	    FROM @CleanupWorkers workers
+	    INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	        ON workers.WorkerId = queue.WorkerId
 	       AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
 
+	    DELETE recovery
+	    FROM {this.Schema}.WorkRecovery recovery
+	    INNER JOIN @DeletedQueueWorkers deletedQueue ON deletedQueue.WorkerId = recovery.WorkerId;
+
 	    DELETE entries
-	    FROM {this.entriesTable} entries
-	    INNER JOIN @CleanupWorkers workers
+	    FROM @CleanupWorkers workers
+	    INNER LOOP JOIN {this.entriesTable} entries WITH (ROWLOCK, INDEX(PK_WorkableWorkEntries))
 	        ON workers.WorkerId = entries.WorkerId
 	    LEFT JOIN @DeletedQueueWorkers deletedQueue
 	        ON deletedQueue.WorkerId = workers.WorkerId
@@ -1162,7 +1172,7 @@ WITH
             {
                 await using var command = connection!.CreateCommand();
                 command.Transaction = sqlTransaction!;
-                command.CommandText = RequiredDmlSetOptions + $"""
+                command.CommandText = $"""
 	DECLARE @CleanupWorkers TABLE
 	(
 	    WorkerId uniqueidentifier NOT NULL,
@@ -1186,14 +1196,18 @@ WITH
 
 	DELETE queue
 	OUTPUT deleted.WorkerId, deleted.LeaseId INTO @DeletedQueueWorkers
-	FROM {this.queueTable} queue
-	INNER JOIN @CleanupWorkers workers
+	FROM @CleanupWorkers workers
+	INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	    ON workers.WorkerId = queue.WorkerId
 	   AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
 
+	DELETE recovery
+	FROM {this.Schema}.WorkRecovery recovery
+	INNER JOIN @DeletedQueueWorkers deletedQueue ON deletedQueue.WorkerId = recovery.WorkerId;
+
 	DELETE entries
-	FROM {this.entriesTable} entries
-	INNER JOIN @CleanupWorkers workers
+	FROM @CleanupWorkers workers
+	INNER LOOP JOIN {this.entriesTable} entries WITH (ROWLOCK, INDEX(PK_WorkableWorkEntries))
 	    ON workers.WorkerId = entries.WorkerId
 	LEFT JOIN @DeletedQueueWorkers deletedQueue
 	    ON deletedQueue.WorkerId = workers.WorkerId
@@ -1221,7 +1235,7 @@ WITH
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 MERGE {this.workflowRunsTable} WITH (HOLDLOCK) AS target
 USING
 (
@@ -1327,7 +1341,7 @@ WHEN NOT MATCHED THEN
         Add(command, "@CreatedAt", run.CreatedAt);
         Add(command, "@StartedAt", run.StartedAt);
         Add(command, "@CompletedAt", run.CompletedAt);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task DeleteWorkflowRunCore(
@@ -1338,12 +1352,12 @@ WHEN NOT MATCHED THEN
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 DELETE FROM {this.workflowRunsTable}
 WHERE RunId = @RunId;
 """;
         Add(command, "@RunId", request.RunId.Value);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task Insert(
@@ -1371,7 +1385,7 @@ WHERE RunId = @RunId;
 
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 	INSERT INTO {this.entriesTable}
 (
     WorkerId,
@@ -1454,7 +1468,7 @@ WHERE RunId = @RunId;
 
         try
         {
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
         }
         catch (SqlException exception) when (exception.Number is 2601 or 2627)
         {
@@ -1472,7 +1486,7 @@ WHERE RunId = @RunId;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 	DECLARE @Entries TABLE
 	(
 	    WorkerId uniqueidentifier NOT NULL,
@@ -1615,7 +1629,7 @@ WHERE RunId = @RunId;
         Add(command, "@EntriesJson", SerializeEnqueueRequests(batch));
         try
         {
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
         catch
@@ -1633,7 +1647,7 @@ WHERE RunId = @RunId;
     {
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions + $"""
+        command.CommandText = $"""
 INSERT INTO {this.entriesTable}
 (
     WorkerId,
@@ -1668,7 +1682,7 @@ VALUES
 
         try
         {
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
         }
         catch (SqlException exception) when (exception.Number is 2601 or 2627)
         {
@@ -1708,7 +1722,6 @@ VALUES
                 await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
                 try
                 {
-                    await ApplyRequiredDmlSetOptions(connection, transaction, cancellationToken);
                     await action(connection, transaction, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                 }
@@ -1783,17 +1796,6 @@ VALUES
         => TryGetSqlServerTransaction(transaction, out var connection, out var dbTransaction)
             ? (connection!, dbTransaction!)
             : throw new InvalidOperationException("Workable.SqlServer requires a SQL Server durability transaction.");
-
-    private static async Task ApplyRequiredDmlSetOptions(
-        DbConnection connection,
-        DbTransaction? transaction,
-        CancellationToken cancellationToken)
-    {
-        await using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = RequiredDmlSetOptions;
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
 
     private static string? Serialize<T>(T value)
         => value is null ? null : JsonSerializer.Serialize(value, JsonOptions);
@@ -1883,7 +1885,7 @@ VALUES
         Add(command, "@WorkersJson", SerializeCleanupRequests(workers));
 
         var lostLeases = new List<WorkQueueDurabilityLease>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
             var workerId = new WorkerId(reader.GetGuid(0));

@@ -22,6 +22,15 @@ internal sealed class WorkExecutionContext(
     private int durableCompletionRecorded;
     private RequestedFailureState? requestedFailure;
 
+    internal WorkerProgress? Progress { get; init; }
+
+    public IWorkCheckpoints Checkpoints => this.Progress ?? throw new InvalidOperationException("No active execution.");
+
+    public WorkResolution? Resolution => this.Progress?.Resolution;
+
+    public void Suspend(string details, object? checkpoint, bool requireApproval, DateTimeOffset? expiresAt)
+        => (this.Progress ?? throw new InvalidOperationException("No active execution.")).Suspend(details, checkpoint, requireApproval, expiresAt);
+
     public WorkSystemId WorkSystemId { get; } = WorkSystemId;
 
     public string? WorkSystemName { get; } = WorkSystemName;
@@ -59,6 +68,7 @@ internal sealed class WorkExecutionContext(
 
     internal void RevokeChildExecution()
     {
+        this.Progress?.Close();
         if (this.ChildQueue is ChildWorkQueueService childQueue)
         {
             childQueue.Revoke();

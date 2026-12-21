@@ -46,6 +46,7 @@ const iterationStatuses: WorkCompletionStatus[] = [
   "Interrupted",
   "Canceled",
   "Paused",
+  "Suspended",
 ];
 const subtleClickableTileClass = "transition-colors hover:border-primary/60 hover:bg-accent/40";
 

@@ -320,16 +320,15 @@ BEGIN
 END
 GO
 
-IF NOT EXISTS (
-    SELECT 1 FROM sys.indexes indexes
-    INNER JOIN sys.tables tables ON tables.object_id = indexes.object_id
-    INNER JOIN sys.schemas schemas ON schemas.schema_id = tables.schema_id
-    WHERE schemas.name = N'workable'
-      AND tables.name = N'WorkSchedules'
-      AND indexes.name = N'IX_WorkableWorkSchedules_RetainedCreator')
-BEGIN
-    EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON [workable].[WorkSchedules] (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes);');
-END
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'[workable].[WorkSchedules]') AND name = N'IX_WorkableWorkSchedules_RetainedCreator')
+    EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON [workable].[WorkSchedules] (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes, Status, DefinitionName);');
+ELSE IF (SELECT COUNT(*) FROM sys.indexes i
+JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+WHERE i.object_id = OBJECT_ID(N'[workable].[WorkSchedules]')
+  AND i.name = N'IX_WorkableWorkSchedules_RetainedCreator'
+  AND ic.is_included_column = 1
+  AND COL_NAME(ic.object_id, ic.column_id) IN (N'PayloadSizeBytes', N'Status', N'DefinitionName')) <> 3
+    EXEC(N'CREATE INDEX IX_WorkableWorkSchedules_RetainedCreator ON [workable].[WorkSchedules] (PersistenceScope, WorkSystemName, CreatedByKey, ScheduleId) INCLUDE (PayloadSizeBytes, Status, DefinitionName) WITH (DROP_EXISTING = ON);');
 GO
 
 IF NOT EXISTS (
@@ -743,8 +742,39 @@ BEGIN
 END
 GO
 
+IF OBJECT_ID(N'workable.WorkRecovery', N'U') IS NULL
+BEGIN
+    CREATE TABLE [workable].[WorkRecovery] (
+        WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
+        Generation bigint NOT NULL,
+        RecoveryJson nvarchar(max) NOT NULL
+    );
+END
+IF OBJECT_ID(N'workable.WorkApprovalHistory', N'U') IS NULL
+BEGIN
+    CREATE TABLE [workable].[WorkApprovalHistory] (
+        RequestId uniqueidentifier NOT NULL PRIMARY KEY,
+        WorkSystemName nvarchar(256) NOT NULL,
+        WorkerId uniqueidentifier NOT NULL,
+        DecidedAt datetimeoffset NOT NULL,
+        DecisionJson nvarchar(max) NOT NULL
+    );
+    CREATE INDEX IX_WorkApprovalHistory_Worker ON [workable].[WorkApprovalHistory](WorkSystemName, WorkerId, DecidedAt);
+END
+GO
+
+IF COL_LENGTH(N'workable.WorkApprovalHistory', N'RetainUntil') IS NULL
+    ALTER TABLE [workable].[WorkApprovalHistory] ADD RetainUntil datetimeoffset NULL;
+GO
+
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'workable.WorkApprovalHistory')
+    AND name = N'IX_WorkApprovalHistory_Retention')
+    CREATE INDEX IX_WorkApprovalHistory_Retention ON [workable].[WorkApprovalHistory](WorkSystemName, RetainUntil)
+        WHERE RetainUntil IS NOT NULL;
+GO
+
 MERGE [workable].[SchemaVersion] WITH (HOLDLOCK) AS target
-USING (SELECT N'QueueDurability' AS Component, 4 AS Version) AS source
+USING (SELECT N'QueueDurability' AS Component, 6 AS Version) AS source
 ON target.Component = source.Component
 WHEN MATCHED THEN UPDATE SET Version = source.Version, UpdatedAt = SYSDATETIMEOFFSET()
 WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Component, source.Version, SYSDATETIMEOFFSET());
@@ -765,7 +795,7 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
 GO
 
 MERGE [workable].[SchemaVersion] WITH (HOLDLOCK) AS target
-USING (SELECT N'Scheduling' AS Component, 2 AS Version) AS source
+USING (SELECT N'Scheduling' AS Component, 3 AS Version) AS source
 ON target.Component = source.Component
 WHEN MATCHED THEN UPDATE SET Version = source.Version, UpdatedAt = SYSDATETIMEOFFSET()
 WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Component, source.Version, SYSDATETIMEOFFSET());

@@ -161,12 +161,13 @@ const overviewWorkerStates: WorkerState[] = [
   "Waiting",
   "Retrying",
   "Paused",
+  "Suspended",
   "Interrupted",
   "Failed",
   "Canceled",
   "Completed",
 ];
-const activeWorkerStates: WorkerState[] = ["Queued", "Running", "Waiting", "Retrying", "Paused"];
+const activeWorkerStates: WorkerState[] = ["Queued", "Running", "Waiting", "Retrying", "Paused", "Suspended"];
 const failedWorkerStates: WorkerState[] = ["Failed"];
 const finalWorkerStates: WorkerState[] = ["Canceled", "Completed"];
 const clickableTileClass = "transition-colors hover:border-primary/70 hover:bg-accent/50";

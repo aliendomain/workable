@@ -129,6 +129,13 @@ internal static class WorkConfigurationComposer
                     Storage = WorkCoordinationStorage.Persistent,
                     Durability = durabilityAttribute.Configuration,
                 },
+                Lifecycle = configuration.Lifecycle with
+                {
+                    Checkpoints = durabilityAttribute.Checkpoints || configuration.Lifecycle.Checkpoints,
+                    Suspensions = durabilityAttribute.Suspensions || configuration.Lifecycle.Suspensions,
+                    RequireApproval = durabilityAttribute.RequireApproval || configuration.Lifecycle.RequireApproval,
+                    Version = Math.Max(configuration.Lifecycle.Version, durabilityAttribute.LifecycleVersion),
+                },
             };
         }
 

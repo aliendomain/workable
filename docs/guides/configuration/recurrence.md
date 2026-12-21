@@ -8,11 +8,15 @@ For configuration source order, precedence, and override rules that apply to eve
 
 Recurring workers keep the same worker identity across iterations. Each iteration invokes the work through a fresh execution scope, so scoped services are created and disposed once per iteration. After an iteration continues, the worker records the iteration, enters `Waiting`, and waits until the recurrence interval elapses. `Push` skips the current wait and starts the next iteration. `Pause` can pause a running iteration or a waiting worker; `Start` resumes a paused worker. `Cancel` permanently stops the worker.
 
+Disabling recurrence while a worker is `Waiting` ends the wait without starting another iteration. This also applies after durable recovery. Workable clears the saved deadline so a restart during cleanup cannot dispatch the canceled iteration.
+
 If an iteration returns `WorkExecutionResult.Failure`, recurrence uses `ContinueAfterFailure` and `CircuitBreakerFailureThreshold` to decide whether to keep running. Transient retry, when configured, creates additional iterations and puts the worker in `Retrying` during retry backoff.
 
 Because a recurring worker remains one active worker across iterations, queue and handle waits can remain pending indefinitely. `Enqueue(...)` can wait indefinitely when start policy is `StartAndReturnAfterCompleted`, and `IWorkerHandle.WaitForCompletion(...)` can also wait indefinitely until recurrence stops.
 
 That includes failure paths. A failed iteration does not necessarily complete the worker or release the handle wait. If recurrence continues after failure, or if transient retry schedules another attempt first, the handle remains pending until the worker actually reaches a terminal completion state.
+
+Worker recurrence and [checkpoints](worker-lifecycle.md) are mutually exclusive. SQL Server preserves the recurring iteration number, failure count and due time. A runtime schedule can create independent checkpoint-enabled workers.
 
 ## Settings
 

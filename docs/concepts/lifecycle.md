@@ -1,5 +1,7 @@
 # Work Lifecycle
 
+[Durable worker recovery](../guides/configuration/worker-lifecycle.md) describes which state survives a restart, how suspension differs from pause and how a reviewer resumes execution.
+
 ## Overview
 
 Work begins when a caller queues a known work definition. The queue resolves the definition, checks whether the current invocation channel is allowed, creates a worker, and returns a handle according to the worker's start policy. After acceptance, the worker belongs to the Workable system; the caller may keep the handle, await it later, or discard it.

@@ -53,6 +53,16 @@ Actual worker logs, profiles, iterations, and results follow the normal worker r
 
 A host can instead register its own `IWorkScheduleStore`. The store contract includes scheduler-host presence operations so `RunMissedExecution` can distinguish logical-system downtime from one host joining an already healthy cluster. Enabling scheduling without a registered store fails system startup rather than silently accepting non-durable schedules.
 
+## SQL Server admission
+
+Scheduling schema version 3 extends the retained-creator index to cover status and definition. After locking occurrence usage for the scope and system, creation checks the per-schedule payload limit first. It then computes the seven quotas in one serializable read. Retained schedule and byte limits include terminal records until cleanup. Only active schedules count toward active limits. When several limits apply, the first rejection wins in this order.
+
+1. Retained schedule count across the system, then for the creator
+2. Retained payload bytes across the system, then for the creator
+3. Active count across the system, then for the creator, then for the definition
+
+With automatic deployment disabled, apply the [SQL Server upgrade](../../packages/extensions/sqlserver/README.md#sql-command-compilation-and-reader-behavior) before deploying the new provider.
+
 ## Create A Schedule
 
 Use the scheduler on an `IWorkSystemSession` when the action belongs to a user or another authenticated caller:

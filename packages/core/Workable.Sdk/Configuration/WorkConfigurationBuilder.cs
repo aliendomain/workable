@@ -3,6 +3,46 @@ using Microsoft.Extensions.Logging;
 namespace Workable;
 internal sealed class WorkConfigurationBuilder(WorkConfiguration configuration) : IWorkConfigurationBuilder
 {
+    /// <summary>Save typed progress between attempts of a non-recurring worker.</summary>
+    public IWorkConfigurationBuilder EnableCheckpoints()
+    {
+        this.configuration = this.configuration with
+        {
+            Lifecycle = this.configuration.Lifecycle with { Checkpoints = true },
+        };
+        return this;
+    }
+
+    /// <summary>Allow executors to suspend until an authorized decision arrives.</summary>
+    public IWorkConfigurationBuilder EnableSuspensions()
+    {
+        this.configuration = this.configuration with
+        {
+            Lifecycle = this.configuration.Lifecycle with { Suspensions = true },
+        };
+        return this;
+    }
+
+    /// <summary>Require a decision before the first execution.</summary>
+    public IWorkConfigurationBuilder RequireApproval(TimeSpan? lifetime = null, bool allowSelfApproval = false)
+    {
+        this.configuration = this.configuration with
+        {
+            Lifecycle = this.configuration.Lifecycle with { RequireApproval = true, ApprovalLifetime = lifetime, AllowSelfApproval = allowSelfApproval },
+        };
+        return this;
+    }
+
+    /// <summary>Set the compatibility version of checkpoints and approvals.</summary>
+    public IWorkConfigurationBuilder LifecycleVersion(int version)
+    {
+        this.configuration = this.configuration with
+        {
+            Lifecycle = this.configuration.Lifecycle with { Version = version },
+        };
+        return this;
+    }
+
     private readonly List<WorkExceptionClassifier> exceptionClassifiers = [];
     private readonly List<WorkAutomaticStartRegistration> automaticStarts = [];
     private readonly List<WorkInitializationRegistration> initializers = [];

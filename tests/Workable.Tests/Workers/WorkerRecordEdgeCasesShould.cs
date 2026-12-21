@@ -284,8 +284,10 @@ public sealed class WorkerRecordEdgeCasesShould
         var worker = CreateWorker("record.concurrency", configuration);
 
         Assert.True(worker.ShouldStartWithConcurrency());
+        Assert.True(worker.CountsAgainstConcurrencyCapacity(WorkConcurrencyBlockingMode.WhileExecuting));
         Assert.False(worker.ShouldStartWithoutConcurrency());
         worker.DeferConcurrencyStart();
+        Assert.False(worker.CountsAgainstConcurrencyCapacity(WorkConcurrencyBlockingMode.WhileExecuting));
         Assert.False(worker.ShouldStartWithConcurrency());
         Assert.True(worker.IsDeferredConcurrencyStartFor(worker.Work.Definition.Id));
         Assert.False(worker.IsDeferredConcurrencyStartFor(WorkDefinitionId.New()));
@@ -295,6 +297,31 @@ public sealed class WorkerRecordEdgeCasesShould
         worker.DeferConcurrencyStart();
         worker.ReserveDeferredConcurrencyStart();
         Assert.False(worker.IsDeferredConcurrencyStartFor(worker.Work.Definition.Id));
+    }
+
+    [Fact]
+    public async Task IgnoreLatePauseFinalizationAfterANewerStart()
+    {
+        var configuration = WorkConfigurationComposer.Apply(WorkDefinition.Create("limited"), null,
+            config => config.QueueDurably().LimitConcurrency(1, blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
+                limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart)).Configuration;
+        var worker = CreateWorker("limited", configuration);
+        var store = new DurableQueueTests.InMemoryDurableQueueStore();
+        var lease = new WorkQueueDurabilityLease(worker.Id, "host", "lease");
+        store.Recovery[worker.Id] = new WorkRecovery(1, State: WorkerState.Pausing);
+        await worker.Recover(store, lease, default);
+        var paused = store.Recovery[worker.Id];
+        Assert.Equal(WorkerState.Paused, paused.State);
+        await worker.FinishPause();
+        Assert.Equal(paused, store.Recovery[worker.Id]);
+
+        Start(worker);
+        await worker.Commit(paused with { State = WorkerState.Running }, null, "start", default);
+        var restarted = store.Recovery[worker.Id];
+        await worker.FinishPause();
+        Assert.Equal(restarted, store.Recovery[worker.Id]);
+        Assert.Equal(WorkerState.Running, worker.State);
+        Assert.True(worker.CountsAgainstConcurrencyCapacity(WorkConcurrencyBlockingMode.WhileExecuting));
     }
 
     private static WorkerRecord CreateWorker(

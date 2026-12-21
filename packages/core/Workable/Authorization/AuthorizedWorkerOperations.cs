@@ -227,4 +227,16 @@ internal sealed class AuthorizedWorkerOperations(
         public static WorkerActionAuthorizationResult NotFound()
             => new(WorkerActionAuthorizationStatus.NotFound, null, []);
     }
+
+    public async Task<IReadOnlyList<WorkApprovalRecord>> ApprovalHistory(WorkerId workerId, CancellationToken cancellationToken = default)
+    {
+        if (!canViewDiagnostics)
+        {
+            return [];
+        }
+
+        var history = await inner.ApprovalHistory(workerId, cancellationToken);
+        return history.Where(row => catalog.TryGetWork(row.DefinitionName, out var work) &&
+            authorization.CanRead(work.Definition)).ToArray();
+    }
 }

@@ -11,6 +11,10 @@ See also:
 - [Queue Durability Configuration](../../../docs/guides/configuration/queue-durability.md)
 - [Configuration Interactions](../../../docs/guides/configuration/interactions.md)
 
+## Worker lifecycle
+
+Queue schema version 6 includes `WorkRecovery` and `WorkApprovalHistory`. The upgrade from version 5 adds an indexed, nullable `RetainUntil` to history. Existing decisions remain indefinitely. New decisions default to 24 hours from the terminal decision. Configure `WorkableSqlServerQueueDurabilityOptions.ApprovalHistory` to change the duration or project sensitive data before insertion. The runtime needs permission to delete expired history. Final cleanup deletes the recovery row in the same transaction as the owned queue entry. The audit table has independent retention and can contain submitted input. See [configuration and permissions](../../../docs/guides/configuration/worker-lifecycle.md).
+
 ## Runtime Configuration
 
 Register SQL Server for runtime schedules, persistent iteration logs, profiles, instrumentation summaries, and temporary capture rules without enabling durable queueing:
@@ -99,7 +103,9 @@ The SQL Server durable queue writes accepted durable workers to the configured s
 
 Durable workflows use the same SQL Server store for workflow-run snapshots. Workable initializes workflow persistence support only when a system has durable workflow definitions, persists durable workflow runs in `workable.WorkflowRuns`, scopes recovery by the configured Workable system name, persists accepted workflow pause and cancel requests on that run snapshot, persists retained child completion receipts in `ChildReceiptsJson`, materializes durable workflow runs for the same persistence scope during system startup, auto-resumes recovered blocked runs when their outstanding failed child workers have already completed successfully, batches outstanding-child existence checks into one set-based query, and uses one SQL transaction to advance the workflow-run snapshot and enqueue durable child workers at each durable dispatch boundary.
 
-Persistence-backed concurrency is enforced during durable queue claiming. Configure persistent coordination with `CoordinatePersistently()`, enable durable queueing, and use `WhileExecuting` blocking with `DeferStart` limit behavior when multiple runtimes share the same SQL Server queue.
+Persistence-backed concurrency is enforced during durable queue claiming. A running executor retains its slot through pause cleanup. After lease expiry, another owner can claim a saved pause, suspension or terminal cleanup without reserving an execution slot. This allows approval expiry to proceed even at the concurrency limit. The owner must still reserve capacity before resuming execution. See [worker recovery](../../../docs/guides/configuration/worker-lifecycle.md).
+
+Configure persistent coordination with `CoordinatePersistently()`, enable durable queueing, and use `WhileExecuting` blocking with `DeferStart` limit behavior when multiple runtimes share the same SQL Server queue.
 
 The queue reader is signal-first. Durable enqueues that Workable commits itself wake the local reader, which coalesces bursts briefly and drains ready rows in configurable batches of 7,500 by default until the queue is empty. After committing a caller-owned transaction, explicitly notify the queue used to enqueue the work so the local reader can start it promptly:
 
@@ -158,6 +164,18 @@ Durable workflow-run cleanup is separate from durable worker-row cleanup. Durabl
 Executor code can tell interruption from explicit cancellation by checking `IWorkExecutionContext.IsInterrupted` when the execution `CancellationToken` is canceled. `IWorkExecutionContext.InterruptionReason` distinguishes shutdown interruption from a lost durable queue lease.
 
 SQL Server treats `LeaseId` as a fencing token. Lease renewal, failed-row retention, and final cleanup all require the current lease id for queue-backed work. If renewal or cleanup affects no rows, the integration reports a lost lease and Workable interrupts the local worker with `WorkInterruptionReason.LeaseLost` instead of letting stale execution finalize a row claimed by another runtime.
+
+## SQL command compilation and reader behavior
+
+Queue, lifecycle, workflow, schedule and execution-diagnostics commands that require DML session settings now apply them before compiling a parameterized inner batch through `sys.sp_executesql`. SQL text and values are bound separately. This allows plan reuse under the required settings within the same command and transaction. Normal recompilation for statistics changes or deferred compilation is still possible. Existing leases, recovery reads, approval history and at-least-once delivery semantics are unchanged. No new schema, stored procedure deployment or server-wide settings are required.
+
+For new persistence commands, bind every value first and call `WithDmlOptions()` once immediately before execution when the statement requires the indexed-table settings. Keep the seven options out of the inner SQL body. The wrapper compiles that body after the options take effect, in the existing transaction. A separate setup command on every write adds another round trip. Workflow writes, transactional enqueues and idempotency reservations now rely on command-scoped options and leave caller session options intact. Keep transaction semantics such as isolation and `XACT_ABORT` explicit where required. Schema scripts establish their settings in a separate batch.
+
+Test new transactional paths against SQL Server with incompatible session settings. Verify commit, rollback, caller settings and expected command round trips. Use the [compilation diagnostics](../../../apps/tools/Workable.PerformanceHarness/README.md#sql-compilation-diagnostics) to compare warmed workloads and the full scenario before attributing recompiles to session options.
+
+Scheduling schema version 3 adds `Status` and `DefinitionName` to the included columns of `IX_WorkableWorkSchedules_RetainedCreator`. The admission query uses a scoped seek on this index with update and serializable range locks. The seven quotas share one aggregate, so work still grows with schedules retained in that system. Existing versions 1 and 2 upgrade in order without losing schedules. The index rebuild can block writes and requires space. Plan the upgrade accordingly. Run `schema apply` before switching providers when automatic deployment is disabled. Validation checks both the version and included columns.
+
+An unrestricted SQL claim reads one extra candidate in ready-index order. If that candidate exists the provider leases only the requested batch and keeps the reader draining. Otherwise it checks for more visible work after leasing. Queue schema version 6 and the ready index definition are unchanged. The reader uses the provider's final-entry exhaustion indication to avoid a redundant query. Other providers keep draining until empty by default. See [queue notifications](../../../docs/guides/configuration/queue-durability.md#operational-notes) and [SQL benchmark diagnostics](../../../apps/tools/Workable.PerformanceHarness/README.md#measuring-durable-sql-batches-and-queue-traffic).
 
 ## Schema CLI
 

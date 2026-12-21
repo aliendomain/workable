@@ -52,7 +52,7 @@ internal sealed class WorkerExecutionInvoker(
             cancellationToken.ThrowIfCancellationRequested();
 
             await using var scope = rootServices.CreateAsyncScope();
-            var context = this.CreateContext(worker, scope.ServiceProvider, executionOptions);
+            var context = this.CreateContext(worker, scope.ServiceProvider, executionOptions, cancellationToken);
             using var childQueueScope = ChildWorkQueueContext.Begin(context.ChildQueue);
             try
             {
@@ -81,6 +81,11 @@ internal sealed class WorkerExecutionInvoker(
 
                 return invocation;
             }
+            catch (SuspensionSignal suspension)
+            {
+                await worker.Suspend(suspension.Request, suspension.Payload, cancellationToken);
+                return new WorkerExecutionInvocationResult(WorkExecutionResult.Success(), false);
+            }
             finally
             {
                 context.RevokeChildExecution();
@@ -105,7 +110,7 @@ internal sealed class WorkerExecutionInvoker(
     private WorkExecutionContext CreateContext(
         WorkerRecord worker,
         IServiceProvider services,
-        WorkerOptions executionOptions)
+        WorkerOptions executionOptions, CancellationToken? execution = null)
     {
         var profiler = services.GetService<IWorkProfiler>() ?? NoOpWorkProfiler.Instance;
         return new WorkExecutionContext(
@@ -139,7 +144,10 @@ internal sealed class WorkerExecutionInvoker(
             },
             failedWorkerOverride => worker.SetFailedWorkerAutoCancelOverride(failedWorkerOverride),
             (transaction, durableCompletionCancellation) =>
-                persistence.CompleteDurably(worker, transaction, durableCompletionCancellation));
+                persistence.CompleteDurably(worker, transaction, durableCompletionCancellation))
+        {
+            Progress = execution is { } token && worker.Configuration.Lifecycle.IsEnabled ? new WorkerProgress(worker, token) : null,
+        };
     }
 
     private static WorkerExecutionInvocationResult ApplyRequestedFailure(

@@ -5,6 +5,10 @@ namespace Workable;
 internal sealed record WorkOperateAuthorizationConfiguration(
     IReadOnlyList<WorkOperateAuthorizationGrant> Grants)
 {
+    internal const WorkOperationPermissions Decisions =
+        WorkOperationPermissions.Approve | WorkOperationPermissions.Reject | WorkOperationPermissions.Resolve;
+    internal const WorkOperationPermissions Supported = WorkOperationPermissions.Operate | Decisions;
+
     public static WorkOperateAuthorizationConfiguration None { get; } = new([]);
 
     public IReadOnlySet<string> Groups { get; } =
@@ -175,7 +179,9 @@ internal sealed record WorkOperateAuthorizationConfiguration(
     {
         if (this.Grants.Count == 0)
         {
-            return WorkOperateAuthorizationDecision.Allow();
+            return (context.Permission & Decisions) == 0
+                ? WorkOperateAuthorizationDecision.Allow()
+                : WorkOperateAuthorizationDecision.Deny();
         }
 
         IReadOnlyList<WorkMessage>? invalidMessages = null;
@@ -210,6 +216,9 @@ internal sealed record WorkOperateAuthorizationConfiguration(
             WorkOperateAction.Pause => WorkOperationPermissions.Pause,
             WorkOperateAction.Cancel => WorkOperationPermissions.Cancel,
             WorkOperateAction.Push => WorkOperationPermissions.Push,
+            WorkOperateAction.Resolve => WorkOperationPermissions.Resolve,
+            WorkOperateAction.Reject => WorkOperationPermissions.Reject,
+            WorkOperateAction.Approve => WorkOperationPermissions.Approve,
             WorkOperateAction.Purge => WorkOperationPermissions.Purge,
             _ => throw new InvalidOperationException($"Unsupported worker action '{action}'."),
         };
@@ -349,7 +358,7 @@ internal static class WorkOperateAuthorizationConfigurationValidator
 
     private static bool IsSupported(WorkOperationPermissions permissions)
         => permissions != WorkOperationPermissions.None &&
-            (permissions & ~WorkOperationPermissions.Operate) == 0;
+            (permissions & ~WorkOperateAuthorizationConfiguration.Supported) == 0;
 
     private static string DescribeDefinition(string? definitionName)
         => string.IsNullOrWhiteSpace(definitionName)

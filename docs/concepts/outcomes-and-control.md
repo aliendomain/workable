@@ -53,6 +53,7 @@ This is why fire-and-forget and request/response queueing can use the same queue
 - `Completed`
 - `Failed`
 - `Paused`
+- `Suspended` while [waiting for an external decision](../guides/configuration/worker-lifecycle.md)
 - `Interrupted`
 - `Canceled`
 - `Invalid`
@@ -84,6 +85,7 @@ Use completion when you care about business outcome. Use queue outcome when you 
 - `Cancel`
 - `Push`
 - `Purge`
+- `Approve`, `Reject` and `Resolve` on an individual suspended worker with a current revision and a reason
 
 `WorkActionOutcome` tells you whether the action request was accepted against the targeted worker revision.
 

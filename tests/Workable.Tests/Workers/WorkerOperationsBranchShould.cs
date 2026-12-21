@@ -41,7 +41,7 @@ public sealed class WorkerOperationsBranchShould
         foreach (var reason in Enum.GetValues<WorkInterruptionReason>())
         {
             var expected = reason == WorkInterruptionReason.LeaseLost
-                ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused
+                ? state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Suspended
                 : state is WorkerState.Queued or WorkerState.Running or WorkerState.Waiting or WorkerState.Retrying;
             Assert.Equal(expected, InvokeWorkerRecordStatic<bool>("CanInterrupt", state, reason));
         }
@@ -67,7 +67,7 @@ public sealed class WorkerOperationsBranchShould
     }
 
     [Fact]
-    public void ClassifyEveryCriticalRetentionFailure()
+    public void ClassifyCriticalWorkerLifecycleFailures()
     {
         var critical = new Exception[]
         {
@@ -82,8 +82,8 @@ public sealed class WorkerOperationsBranchShould
         };
 
         Assert.All(critical, exception =>
-            Assert.False(InvokeStatic<bool>("IsNonCriticalRetentionFailure", exception)));
-        Assert.True(InvokeStatic<bool>("IsNonCriticalRetentionFailure", new InvalidOperationException()));
+            Assert.False(WorkerLifecycleExceptions.IsNonCritical(exception)));
+        Assert.True(WorkerLifecycleExceptions.IsNonCritical(new InvalidOperationException()));
     }
 
     [Fact]

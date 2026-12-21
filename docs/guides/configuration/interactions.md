@@ -6,6 +6,8 @@ For configuration source order, precedence, and override rules that apply before
 
 This page does not describe one standalone configuration object. It describes the behavior that appears when multiple configuration facets are combined.
 
+[Checkpoint and approval settings](worker-lifecycle.md) require durable queueing. Worker recurrence and application checkpoints are mutually exclusive. A suspension can save a checkpoint atomically.
+
 ## Settings
 
 | Interaction | Settings involved | Description |
@@ -61,6 +63,8 @@ Start configuration controls when queueing returns to the caller. Concurrency ca
 With `StartAndReturnAfterStarted`, a queue call waits until the worker actually starts. If concurrency defers the worker, the queue call waits while the worker remains queued. With `StartAndReturnAfterCompleted`, the queue call waits through deferred start and execution.
 
 With `DoNotStart`, queueing accepts the worker but leaves it queued. Concurrency capacity is reserved when the worker is started, not when the worker is accepted.
+
+After an operator starts a durable worker, a recovered retry continues at its saved deadline subject to available capacity. A newly queued `DoNotStart` worker still waits for a start command. See [worker recovery](worker-lifecycle.md).
 
 Manual start honors `OverrideBehavior`.
 

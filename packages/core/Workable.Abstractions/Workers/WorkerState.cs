@@ -64,4 +64,7 @@ public enum WorkerState
     /// The worker completed in a failed state.
     /// </summary>
     Failed,
+
+    /// <summary>Awaiting an external decision. This releases execution capacity.</summary>
+    Suspended,
 }

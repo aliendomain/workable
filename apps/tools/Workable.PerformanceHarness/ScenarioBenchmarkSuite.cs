@@ -7,8 +7,9 @@ using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
 using Workable;
 using Workable.PerformanceHarness;
+using Workable.SqlServer;
 
-internal static class ScenarioBenchmarkSuite
+internal static partial class ScenarioBenchmarkSuite
 {
     private const string EvenWorkName = "perf.lifecycle.even";
     private const string OddWorkName = "perf.lifecycle.odd";
@@ -46,6 +47,8 @@ internal static class ScenarioBenchmarkSuite
     ];
     private static readonly string[] DurableOnlyScenarios =
     [
+        "durable-sql-batches",
+        "durable-sql-steady",
         "durable-worker-claim-isolation",
         "durable-worker-lifecycle-breakdown",
         "durable-memory-release-after-purge",
@@ -65,7 +68,9 @@ internal static class ScenarioBenchmarkSuite
 
         foreach (var scenario in scenarios)
         {
-            var metrics = await RunScenario(scenario, options, cancellationToken);
+            var metrics = options.SqlDiagnostics == "compilation"
+                ? await RunCompilationDiagnostics(scenario, options, cancellationToken)
+                : await RunScenario(scenario, options, cancellationToken);
             foreach (var metric in metrics.Items)
             {
                 Console.WriteLine(
@@ -118,6 +123,8 @@ internal static class ScenarioBenchmarkSuite
             "index-update-cost" => await RunIndexUpdateCost(scenario, options, cancellationToken),
             "memory-growth" => await RunMemoryGrowth(scenario, options, cancellationToken),
             "memory-release-after-purge" => await RunMemoryReleaseAfterPurge(scenario, options, cancellationToken),
+            "durable-sql-steady" => await RunSqlSteady(scenario, options, cancellationToken),
+            "durable-sql-batches" => await RunSqlBatches(scenario, options, cancellationToken),
             "durable-worker-claim-isolation" => await RunDurableWorkerClaimIsolation(scenario, options, cancellationToken),
             "durable-worker-lifecycle-breakdown" => await RunDurableWorkerLifecycleBreakdown(scenario, options, cancellationToken),
             "durable-memory-release-after-purge" => await RunDurableMemoryReleaseAfterPurge(scenario, options, cancellationToken),
@@ -836,6 +843,7 @@ internal static class ScenarioBenchmarkSuite
             recentClaimSampleCapacity: options.DurableClaimSampleCapacity,
             executor: CreateInstrumentedWorkExecutor(options.WorkDelay, stages)))
         {
+            await using var trace = await SqlOverlapTrace.Start(options.SqlDiagnostics, harness.ConnectionString, cancellationToken);
             var allocatedBefore = GC.GetTotalAllocatedBytes(precise: false);
             var totalStopwatch = Stopwatch.StartNew();
             admissionStartedAt = DateTimeOffset.UtcNow;
@@ -866,6 +874,10 @@ internal static class ScenarioBenchmarkSuite
             totalStopwatch.Stop();
             totalElapsed = totalStopwatch.Elapsed;
             allocatedBytes = GC.GetTotalAllocatedBytes(precise: false) - allocatedBefore;
+            if (trace is not null)
+            {
+                await trace.Report(metrics, cancellationToken);
+            }
         }
 
         metrics.Add("workers", options.Workers, "workers");
@@ -2720,14 +2732,6 @@ internal static class ScenarioBenchmarkSuite
 
             await using var command = connection.CreateCommand();
             command.CommandText = $"""
-SET ANSI_NULLS ON;
-SET QUOTED_IDENTIFIER ON;
-SET ANSI_PADDING ON;
-SET ANSI_WARNINGS ON;
-SET ARITHABORT ON;
-	SET CONCAT_NULL_YIELDS_NULL ON;
-	SET NUMERIC_ROUNDABORT OFF;
-
 	DECLARE @Entries TABLE
 	(
 	    WorkerId uniqueidentifier NOT NULL,
@@ -2851,7 +2855,7 @@ SELECT
 """;
             var entriesJson = command.Parameters.Add("@EntriesJson", SqlDbType.NVarChar, -1);
             entriesJson.Value = JsonSerializer.Serialize(payload, HarnessJson.Options);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
         }
     }
 

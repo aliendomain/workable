@@ -24,4 +24,13 @@ public enum WorkAction
     /// Permanently purges a worker and its retained data.
     /// </summary>
     Purge,
+
+    /// <summary>Approve a pending approval.</summary>
+    Approve,
+
+    /// <summary>Reject a pending approval.</summary>
+    Reject,
+
+    /// <summary>Resolve a pending suspension.</summary>
+    Resolve,
 }

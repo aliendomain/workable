@@ -12,6 +12,9 @@ public sealed class WorkerStateMachineTests
         WorkAction.Cancel,
         WorkAction.Push,
         WorkAction.Purge,
+        WorkAction.Approve,
+        WorkAction.Reject,
+        WorkAction.Resolve,
     ];
 
     public static TheoryData<WorkerState, WorkAction, WorkActionStatus, WorkerState?, bool, bool> ActionTransitions()
@@ -170,6 +173,12 @@ public sealed class WorkerStateMachineTests
             case WorkAction.Push:
                 Add(data, state, action, PushStatus(state), PushNextState(state));
                 break;
+            // Only the durable decision path may release a suspension.
+            case WorkAction.Approve:
+            case WorkAction.Reject:
+            case WorkAction.Resolve:
+                Add(data, state, action, ConflictOr(state, false), nextState: null);
+                break;
             case WorkAction.Purge:
                 Add(data, state, action, PurgeStatus(state), nextState: null, removesWorker: WorkerStateMachine.IsFinal(state));
                 break;
@@ -219,7 +228,7 @@ public sealed class WorkerStateMachineTests
         => state switch
         {
             WorkerState.Running => WorkerState.Canceling,
-            WorkerState.Queued or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Interrupted or WorkerState.Failed => WorkerState.Canceled,
+            WorkerState.Queued or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Paused or WorkerState.Suspended or WorkerState.Interrupted or WorkerState.Failed => WorkerState.Canceled,
             _ => null,
         };
 

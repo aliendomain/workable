@@ -79,6 +79,8 @@ internal sealed class WorkerEventPublisher(
         this.CompletionObserved?.Invoke(worker, status);
     }
 
+    internal void Restored(WorkerRecord worker) => this.Publish(worker, "worker.restored");
+
     internal void Waiting(WorkerRecord worker)
     {
         var recurrenceInterval = worker.GetConfiguration().Recurrence.Interval;

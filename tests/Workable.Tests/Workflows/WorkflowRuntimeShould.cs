@@ -2958,9 +2958,21 @@ public sealed class WorkflowRuntimeShould
         var remainingWorkerId = interruptedRun!.Steps.Single(step => step.Name == "join").WorkerIds.Single();
         var remainingRequest = store.Enqueued.Single(request => request.WorkerId == remainingWorkerId);
 
+        // Receipt persistence captures the run before shutdown and serializes it later.
+        var run = Assert.IsType<WorkflowRunState>(await firstSystem.WorkflowRuntime.GetVisibleState(
+            handle.RunId!.Value, WorkRequestContext.Create(WorkInvocationChannel.InProcess)));
+        Func<WorkflowRunPersistenceRecord> pendingReceipt = () => run.ToPersistenceRecord("workflow-tests");
         await StopWithTimeout(firstSystem, TimeSpan.FromSeconds(2));
         var canceled = await handle.WaitForCompletion();
         Assert.Equal(WorkflowRunStatus.Canceled, canceled.Status);
+        Assert.Equal(WorkflowRunStatus.Canceled, run.GetStatus());
+        var persistence = new WorkflowPersistenceCoordinator(store, "workflow-tests");
+        await persistence.UpsertRunCoalesced(handle.RunId.Value, pendingReceipt, CancellationToken.None);
+        var recovery = Assert.IsType<WorkflowRunPersistenceRecord>(store.GetWorkflowRun(handle.RunId.Value));
+        Assert.Equal(WorkflowRunStatus.Running, recovery.Status);
+        Assert.Null(recovery.CompletedAt);
+        Assert.Equal(remainingWorkerId, Assert.Single(recovery.Steps.Single(step => step.Name == "join").WorkerIds));
+        Assert.Equal("sample.alpha", Assert.Single(recovery.ChildReceipts).DefinitionName);
         store.Requeue(remainingWorkerId);
         store.RequireWorkflowReadBeforeNextClaim();
 
@@ -4770,7 +4782,16 @@ public sealed class WorkflowRuntimeShould
     [Fact]
     public async Task PurgeFinalWorkflowRunAfterChildrenArePurgedByRetention()
     {
-        var store = new TestWorkflowPersistenceStore();
+        var deleting = new TaskCompletionSource<WorkerId>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDelete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new TestWorkflowPersistenceStore
+        {
+            BeforeDeleteFinal = workers =>
+            {
+                deleting.TrySetResult(Assert.Single(workers).WorkerId);
+                return releaseDelete.Task;
+            },
+        };
         var slowRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var services = new ServiceCollection();
         services.AddSingleton<IWorkPersistenceStore>(store);
@@ -4822,29 +4843,34 @@ public sealed class WorkflowRuntimeShould
             "workflow.completed.child-lifetime.retry",
             WorkRequestContext.Create(WorkInvocationChannel.InProcess));
 
-        WorkerId fastWorkerId = default;
-        await TestEventually.Until(
-            async () =>
-            {
-                var snapshot = system.WorkflowRuntime.Get(handle.RunId!.Value);
-                var fastStep = snapshot?.Steps.SingleOrDefault(step => step.Name == "fast");
-                if (fastStep is null || fastStep.WorkerIds.Count != 1 || snapshot!.Status == WorkflowRunStatus.Completed)
-                {
-                    return false;
-                }
-
-                fastWorkerId = fastStep.WorkerIds.Single();
-                var fastWorker = await system.Query.Worker(fastWorkerId);
-                return fastWorker?.State == WorkerState.Completed;
-            },
-            "Expected the fast child worker to complete while the workflow was still waiting on the slow child.",
-            timeout: TimeSpan.FromSeconds(10));
+        WorkerId fastWorkerId;
+        try
+        {
+            // Keep the durable row present across a retention pass. The slow child is still blocked.
+            fastWorkerId = await deleting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var started = DateTimeOffset.UtcNow;
+            await TestEventually.Until(
+                () => system.WorkerOperations.RetentionDiagnostics.LastRunAt >= started ||
+                    system.WorkerOperations.RetentionDiagnostics.TotalPurgedCount > 0,
+                "Expected retention to inspect the completed worker while deletion was pending.");
+            var snapshot = Assert.IsType<WorkflowRunSnapshot>(system.WorkflowRuntime.Get(handle.RunId!.Value));
+            Assert.Equal(WorkflowRunStatus.Running, snapshot.Status);
+            Assert.Equal(fastWorkerId, Assert.Single(snapshot.Steps.Single(step => step.Name == "fast").WorkerIds));
+            Assert.Equal(WorkCompletionStatus.Completed, Assert.Single(snapshot.ChildReceipts).CompletionStatus);
+            Assert.Equal(WorkerState.Completed, (await system.Query.Worker(fastWorkerId))?.State);
+            Assert.True(await store.DurableWorkerExists(fastWorkerId));
+        }
+        finally
+        {
+            releaseDelete.TrySetResult();
+        }
 
         await TestEventually.Until(
             async () => await system.Query.Worker(fastWorkerId) is null,
             "Expected retention to purge the completed fast child while the workflow was still running.",
             timeout: TimeSpan.FromSeconds(20));
 
+        Assert.False(await store.DurableWorkerExists(fastWorkerId));
         slowRelease.TrySetResult();
 
         var completion = await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(10));
@@ -5174,6 +5200,8 @@ public sealed class WorkflowRuntimeShould
 
         public List<WorkflowRunId> DeletedWorkflowRuns { get; } = [];
 
+        public Func<IReadOnlyList<WorkQueueDurabilityCleanupRequest>, Task>? BeforeDeleteFinal { get; init; }
+
         public Func<WorkflowRunPersistenceRecord, CancellationToken, Task>? BeforeWorkflowUpsert { get; init; }
 
         public WorkflowRunPersistenceRecord? GetWorkflowRun(WorkflowRunId runId)
@@ -5280,16 +5308,19 @@ public sealed class WorkflowRuntimeShould
             CancellationToken cancellationToken = default)
             => Task.CompletedTask;
 
-        public Task DeleteFinal(
+        public async Task DeleteFinal(
             IReadOnlyList<WorkQueueDurabilityCleanupRequest> workers,
             CancellationToken cancellationToken = default)
         {
+            if (this.BeforeDeleteFinal is not null)
+            {
+                await this.BeforeDeleteFinal(workers);
+            }
+
             lock (this.sync)
             {
                 this.DeletedFinalWorkers.AddRange(workers.Select(worker => worker.WorkerId));
             }
-
-            return Task.CompletedTask;
         }
 
         public Task DeleteFinal(

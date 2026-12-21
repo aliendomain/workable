@@ -57,4 +57,8 @@ public interface IWorkerOperations
         WorkerVersion worker,
         WorkerReconfiguration changes,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Lists retained decisions for one worker. Returns no records without audit access.</summary>
+    Task<IReadOnlyList<WorkApprovalRecord>> ApprovalHistory(WorkerId workerId, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<WorkApprovalRecord>>([]);
 }
