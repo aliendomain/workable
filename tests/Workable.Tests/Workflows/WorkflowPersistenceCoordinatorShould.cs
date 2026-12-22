@@ -288,6 +288,139 @@ public sealed class WorkflowPersistenceCoordinatorShould
         }
     }
 
+    [Fact]
+    public async Task RetirePayloadAndFenceQueuedWritesAfterLosingOwnership()
+    {
+        var run = PendingSiblingReceipt();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            UpsertHandler = async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+                throw new WorkflowPersistenceConflictException(run.RunId);
+            },
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, run.WorkSystemName);
+        var payload = RememberPayload(coordinator, run);
+        var first = coordinator.UpsertRun(run, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = coordinator.UpsertRun(run, default);
+        release.TrySetResult();
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => first);
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => queued);
+        GC.Collect();
+        Assert.False(payload.IsAlive);
+        // A new insert at revision zero could resurrect a run deleted by the winner.
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => coordinator.DeleteRun(run.RunId, default));
+        Assert.Empty(store.DeletedRuns);
+        Assert.Single(store.UpsertedRuns);
+        coordinator.ClearRuns();
+        coordinator.RestoreRevision(run);
+        await coordinator.DeleteRun(run.RunId, default);
+        Assert.Equal(run.RunRevision, Assert.Single(store.DeletedRuns).RunRevision);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference RememberPayload(WorkflowPersistenceCoordinator coordinator, WorkflowRunPersistenceRecord run)
+        {
+            var output = WorkOutput.FromValue("checkpoint only");
+            coordinator.RestoreRevision(run with { ChildReceipts = [run.ChildReceipts[0] with { Output = output }] });
+            return new WeakReference(output);
+        }
+    }
+
+    [Theory]
+    [InlineData("same")]
+    [InlineData("requester")]
+    [InlineData("cancel")]
+    [InlineData("dispatch")]
+    public async Task MergeReceiptsOnlyForTheSameAcceptedPause(string change)
+    {
+        var child = PendingSiblingReceipt();
+        var prior = child with
+        {
+            Status = WorkflowRunStatus.Running, ChildReceipts = [], ReceiptLeases = [],
+            PendingControlAction = "Pause",
+            PendingControlRequestContext = WorkRequestContext.Create(WorkInvocationChannel.InProcess),
+        };
+        var current = prior with { RunRevision = 8, ChildReceipts = child.ChildReceipts };
+        current = change switch
+        {
+            "requester" => current with { PendingControlRequestContext = null },
+            "cancel" => current with { PendingControlAction = "Cancel" },
+            "dispatch" => current with { Steps = [prior.Steps[0] with { WorkerIds = [child.ChildReceipts[0].WorkerId] }] },
+            _ => current,
+        };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [current],
+            UpsertHandler = (row, _) => row.RunRevision == 7
+                ? throw new WorkflowPersistenceConflictException(row.RunId)
+                : Task.CompletedTask,
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, prior.WorkSystemName);
+        coordinator.RestoreRevision(prior);
+        var write = coordinator.UpsertRun(prior with
+        {
+            Status = WorkflowRunStatus.Paused, PendingControlAction = null, PendingControlRequestContext = null,
+        }, default);
+        if (change != "same")
+        {
+            await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => write);
+            Assert.Single(store.UpsertedRuns);
+            return;
+        }
+
+        await write;
+        Assert.Equal(2, store.UpsertedRuns.Count);
+        var paused = store.UpsertedRuns.Last();
+        Assert.Equal(8, paused.RunRevision);
+        Assert.Equal(WorkflowRunStatus.Paused, paused.Status);
+        Assert.Null(paused.PendingControlAction);
+        Assert.Equal(child.ChildReceipts, paused.ChildReceipts);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("definition")]
+    [InlineData("graph")]
+    [InlineData("dispatch")]
+    [InlineData("unversioned")]
+    [InlineData("canceling")]
+    [InlineData("canceled")]
+    [InlineData("cancel-accepted")]
+    public async Task ForbidRemoteCleanupWithoutAReceiptOrConfirmedCancellation(string change)
+    {
+        var child = PendingSiblingReceipt();
+        var receipt = child.ChildReceipts[0];
+        var parent = child with { DefinitionFingerprint = "graph", ChildReceipts = [], ReceiptLeases = [] };
+        var current = change switch
+        {
+            "definition" => parent with { DefinitionName = "other" },
+            "graph" => parent with { DefinitionFingerprint = "changed" },
+            "dispatch" => parent with { Steps = [] },
+            "unversioned" => parent with { RunRevision = null },
+            "canceled" => parent with { Status = WorkflowRunStatus.Canceled },
+            _ => parent with { PendingControlAction = "Cancel" },
+        };
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = change == "missing" ? [] : [current] };
+        var coordinator = new WorkflowPersistenceCoordinator(store, parent.WorkSystemName);
+        var provenance = new WorkflowProvenance(parent.RunId, parent.DefinitionName, receipt.StepName);
+        var canceled = change is "canceled" or "cancel-accepted";
+        var publish = coordinator.PublishClaimedChild(provenance, "graph",
+            canceled ? receipt with { State = WorkerState.Canceled, Output = null } : receipt, child.ReceiptLeases[0]);
+        if (canceled)
+            await publish;
+        else
+        {
+            var error = await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => publish);
+            Assert.Equal(child.ReceiptLeases, error.Leases);
+        }
+        Assert.Empty(store.UpsertedRuns);
+    }
+
     private static WorkflowRunPersistenceRecord PendingSiblingReceipt()
     {
         var run = CreateRun("workflow-persistence-tests", "split");

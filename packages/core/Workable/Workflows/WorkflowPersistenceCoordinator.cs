@@ -15,9 +15,16 @@ internal sealed class WorkflowPersistenceCoordinator(
 
     // Remember the graph this owner actually committed. A newer revision alone
     // cannot distinguish new receipts from a competing dispatch or control action.
-    private readonly ConcurrentDictionary<WorkflowRunId, WorkflowRunPersistenceRecord> checkpoints = new();
+    // A null entry fences retired writers without keeping the graph or its payloads alive.
+    // Absence, by contrast, authorizes a new run at revision zero.
+    private readonly ConcurrentDictionary<WorkflowRunId, WorkflowRunPersistenceRecord?> checkpoints = new();
 
-    private long Revision(WorkflowRunId id) => this.checkpoints.GetValueOrDefault(id)?.RunRevision ?? 0;
+    private WorkflowRunPersistenceRecord? Checkpoint(WorkflowRunId id)
+        => this.checkpoints.TryGetValue(id, out var saved)
+            ? saved ?? throw new WorkflowPersistenceConflictException(id)
+            : null;
+
+    private long Revision(WorkflowRunId id) => this.Checkpoint(id)?.RunRevision ?? 0;
 
     public event Action<WorkflowRunId, WorkflowPersistenceConflictException>? Conflict;
 
@@ -199,7 +206,7 @@ internal sealed class WorkflowPersistenceCoordinator(
                 runId,
                 async () =>
                 {
-                    var prior = this.checkpoints.GetValueOrDefault(runId);
+                    var prior = this.Checkpoint(runId);
                     try
                     {
                         await this.ExecuteInTransaction(action, cancellationToken);
@@ -269,6 +276,7 @@ internal sealed class WorkflowPersistenceCoordinator(
 
     private void RetireRun(WorkflowRunId id, WorkflowPersistenceConflictException conflict)
     {
+        this.checkpoints[id] = null;
         this.coalescedUpserts.TryRemove(id, out _);
         this.Conflict?.Invoke(id, conflict);
     }
@@ -618,7 +626,7 @@ internal sealed class WorkflowPersistenceCoordinator(
             }
 
             var saved = await this.ReadRun(id, CancellationToken.None);
-            var prior = this.checkpoints.GetValueOrDefault(id);
+            var prior = this.Checkpoint(id);
             if (prior is null || saved?.RunRevision is not long revision || revision < prior.RunRevision ||
                 saved.CreatedAt != prior.CreatedAt || saved.DefinitionName != prior.DefinitionName ||
                 saved.DefinitionFingerprint != prior.DefinitionFingerprint ||
@@ -654,11 +662,18 @@ internal sealed class WorkflowPersistenceCoordinator(
         => this.RunExclusive(child.RunId, async () =>
         {
             var saved = await this.ReadRun(child.RunId, CancellationToken.None);
-            if (saved is not null && saved.DefinitionName == child.DefinitionName &&
-                saved.DefinitionFingerprint == fingerprint)
-            {
-                await this.PublishRemoteReceipts(saved, [receipt], [lease]);
-            }
+            if (saved is null || saved.DefinitionName != child.DefinitionName ||
+                saved.DefinitionFingerprint != fingerprint || !IsDispatched(saved, receipt))
+                throw new WorkQueueDurabilityLeaseLostException(lease);
+
+            // Cancellation can settle unfinished work without a successful result.
+            // A pending pause, however, must preserve the result for resume.
+            if (receipt.State == WorkerState.Canceled && saved.RunRevision.HasValue &&
+                (saved.Status == WorkflowRunStatus.Canceled || saved.PendingControlAction == nameof(WorkflowAction.Cancel)))
+                return;
+
+            if (!await this.PublishRemoteReceipts(saved, [receipt], [lease]))
+                throw new WorkQueueDurabilityLeaseLostException(lease);
         }, CancellationToken.None);
 
     // A host may have claimed children dispatched after it started. Its
@@ -680,7 +695,7 @@ internal sealed class WorkflowPersistenceCoordinator(
             if (missing is null) return false;
             if (missing.Count == 0) return true;
             if (saved.Status is not (WorkflowRunStatus.Running or WorkflowRunStatus.Blocked or WorkflowRunStatus.Paused) ||
-                saved.PendingControlAction is not null) return false;
+                saved.PendingControlAction is not (null or nameof(WorkflowAction.Pause))) return false;
 
             try
             {
@@ -733,7 +748,10 @@ internal sealed class WorkflowPersistenceCoordinator(
         bool allowJoinProgress = true)
         => local.Status is WorkflowRunStatus.Blocked or WorkflowRunStatus.Running or WorkflowRunStatus.Paused &&
             saved.Status == local.Status &&
-            saved.PendingControlAction is null && local.PendingControlAction is null &&
+            saved.PendingControlAction == local.PendingControlAction &&
+            (local.PendingControlAction is null ||
+                local.PendingControlAction == nameof(WorkflowAction.Pause) &&
+                saved.PendingControlRequestContext == local.PendingControlRequestContext) &&
             saved.StartedAt == local.StartedAt &&
             saved.Steps.Count == local.Steps.Count && local.Steps.Zip(saved.Steps).All(pair =>
                 pair.First.Name == pair.Second.Name && pair.First.Kind == pair.Second.Kind &&
@@ -803,7 +821,7 @@ internal sealed class WorkflowPersistenceCoordinator(
             return;
         }
 
-        var prior = this.checkpoints.GetValueOrDefault(run.RunId);
+        var prior = this.Checkpoint(run.RunId);
         var expected = expectedRevision ?? prior?.RunRevision ?? 0;
         var original = run;
         while (true)
@@ -823,7 +841,9 @@ internal sealed class WorkflowPersistenceCoordinator(
             }
             catch (WorkflowPersistenceConflictException) when (expectedRevision is null &&
                 (prior?.Status == WorkflowRunStatus.Running &&
-                    run.Status is WorkflowRunStatus.Running or WorkflowRunStatus.Blocked or WorkflowRunStatus.Completed ||
+                    (run.Status is WorkflowRunStatus.Running or WorkflowRunStatus.Blocked or WorkflowRunStatus.Completed ||
+                     run.Status == WorkflowRunStatus.Paused && prior.PendingControlAction == nameof(WorkflowAction.Pause)) ||
+                 prior?.Status == WorkflowRunStatus.Blocked && run.Status == WorkflowRunStatus.Blocked ||
                  prior?.Status == WorkflowRunStatus.Paused &&
                     run.Status is WorkflowRunStatus.Running or WorkflowRunStatus.Paused or WorkflowRunStatus.Canceled))
             {

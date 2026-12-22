@@ -348,6 +348,10 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 await leader.Kill();
                 active.Remove(leader);
                 await Expire(leader);
+                // The parent is now the replacement. Keep draining even if SQL
+                // returns the expired siblings across several claim batches.
+                store.ClaimOne = true;
+                store.YieldToSecondHost = false;
                 store.YieldNextClaim = false;
                 system.Queue.NotifyDurableWorkAvailable();
             }

@@ -14,6 +14,59 @@ public sealed partial class WorkableSqlServerPersistenceTests
         from boundary in Enum.GetValues<CompletionBoundary>()
         select new object[] { action, boundary };
 
+    [Fact]
+    public async Task RetriedChildCommitsWhileTheParentIsSettlingItsBlockedJoin()
+    {
+        await using var db = await this.OpenConnection();
+        await Execute(db, ExecutionLedger);
+        var block = new ScheduleGate();
+        var attempts = 0;
+        async Task<WorkExecutionResult> Finish(IWorkExecutionContext context, SqlConnection connection,
+            SqlTransaction transaction, WorkExecutionResult result, CancellationToken token)
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                await transaction.RollbackAsync(token);
+                return WorkExecutionResult.Failure([WorkMessage.Error("retry", "retry")]);
+            }
+            await context.CompleteDurablyWithSqlServerTransaction(connection, transaction, result, token);
+            await transaction.CommitAsync(token);
+            return result;
+        }
+
+        await using var parent = this.ScheduleStore(WorkerState.Paused)
+            .AddWorkableSystem("races", b => TransactionGraph(b, this.ConnectionString, output: true, finish: Finish))
+            .BuildServiceProvider();
+        var store = Store(parent);
+        var system = SystemOf(parent);
+        store.YieldNextClaim = true;
+        await system.Start();
+        try
+        {
+            var id = await StartCharge(parent);
+            var blockedWrites = 0;
+            store.WorkflowWriteBoundary = (row, saved) =>
+                !saved && row.Status == WorkflowRunStatus.Blocked && Interlocked.Increment(ref blockedWrites) == 2
+                    ? block.Hold() : Task.CompletedTask;
+            store.YieldNextClaim = false;
+            system.Queue.NotifyDurableWorkAvailable();
+            await block.Entered;
+            await WaitForWorkerState(system, id, WorkerState.Failed);
+            Assert.Equal(WorkflowRunStatus.Blocked, (await ScheduleRow(store)).Status);
+            Assert.True((await system.Workers.Execute((await system.Query.Worker(id))!.Version, WorkAction.Start)).IsAccepted);
+            await TestEventually.Until(async () => (await ScheduleRow(store)).ChildReceipts.Any(r => r.WorkerId == id),
+                "The restarted child did not commit.");
+            block.Release();
+            await AssertChargeCompleted(parent, db, id, output: true);
+            Assert.Equal(2, attempts);
+        }
+        finally
+        {
+            block.Release();
+            await system.Stop();
+        }
+    }
+
     [Theory]
     [MemberData(nameof(CompletionActions))]
     public async Task TransactionalChildAndWorkerActionHaveOneWinner(WorkAction action, CompletionBoundary boundary)

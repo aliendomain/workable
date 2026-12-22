@@ -66,7 +66,8 @@ public sealed partial class WorkableSqlServerPersistenceTests
         Func<bool, Task>? boundary = null, bool output = false, string host = "child",
         Func<string, Task>? beforeCompletion = null, bool siblings = false,
         TaskCompletionSource<WorkQueueDurabilityLeaseLostException>? lost = null,
-        Func<IWorkExecutionContext, SqlConnection, SqlTransaction, WorkExecutionResult, CancellationToken, Task<WorkExecutionResult>>? finish = null)
+        Func<IWorkExecutionContext, SqlConnection, SqlTransaction, WorkExecutionResult, CancellationToken, Task<WorkExecutionResult>>? finish = null,
+        bool transactional = true)
     {
         builder.RequireAuthorization(false);
         var charge = WorkDefinition.Create("charge");
@@ -89,6 +90,11 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 ? WorkExecutionResult.Success(WorkOutput.FromValue(new[] { "invoice", "receipt" }), [WorkMessage.Info("paid", "settled")])
                 : WorkExecutionResult.Success();
             if (finish is not null) return await finish(context, connection, transaction, result, token);
+            if (!transactional)
+            {
+                await transaction.CommitAsync(token);
+                return result;
+            }
             try
             {
                 if (output)
@@ -108,7 +114,9 @@ public sealed partial class WorkableSqlServerPersistenceTests
             return result;
         }, c =>
         {
-            c.QueueDurably().CompleteDurably();
+            c.QueueDurably();
+            if (transactional) c.CompleteDurably();
+            else c.ConfigureRetention(TimeSpan.FromMilliseconds(250));
             if (finish is not null) c.RetryTransientFailures(1, TimeSpan.FromMilliseconds(10), TimeSpan.Zero);
         });
         builder.AddWork(send, async (context, input, token) =>
@@ -338,11 +346,24 @@ public sealed partial class WorkableSqlServerPersistenceTests
 
     private static async Task AssertChargeCompleted(ServiceProvider owner, SqlConnection db, WorkerId charge, bool output)
     {
-        var final = await TestEventually.UntilNotNull(async () =>
+        WorkflowRunPersistenceRecord final;
+        try
+        {
+            final = await TestEventually.UntilNotNull(async () =>
+            {
+                var saved = await ScheduleRow(Store(owner));
+                return saved.Status == WorkflowRunStatus.Completed ? saved : null;
+            }, "The parent did not advance from the committed charge.");
+        }
+        catch (Xunit.Sdk.TrueException)
         {
             var saved = await ScheduleRow(Store(owner));
-            return saved.Status == WorkflowRunStatus.Completed ? saved : null;
-        }, "The parent did not advance from the committed charge.");
+            var live = WorkflowStatus(SystemOf(owner), saved.RunId) ?? "absent";
+            var rows = await Scalar<int>(db, "SELECT COUNT(*) FROM workable.WorkQueueEntries;");
+            var steps = string.Join(", ", saved.Steps.Select(s => $"{s.Name}={s.Status}"));
+            throw new Xunit.Sdk.XunitException($"Charge did not advance. Live={live}, stored={saved.Status}, " +
+                $"revision={saved.RunRevision}, receipts={saved.ChildReceipts.Count}, rows={rows}, {steps}.");
+        }
         await TestEventually.Until(async () => await Scalar<int>(db, "SELECT COUNT(*) FROM workable.WorkQueueEntries;") == 0);
         await AssertChargeResult(final, db, charge, output);
     }

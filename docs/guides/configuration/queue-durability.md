@@ -279,6 +279,8 @@ Stopping a Workable system interrupts active work instead. Queued, running, wait
 
 A workflow child that already finished can still have a receipt write in progress. During graceful shutdown, Workable waits for that write before flushing final queue deletions. A blocked parent can then use the receipt to resume on the next host.
 
+For an ordinary `QueueDurably` child running on a host without a local parent, Workable checks for the saved receipt before deleting the completed child's queue row. A timeout or temporary store outage triggers another read and publication attempt with the original receipt and lease. Shutdown stops the retry delay. If the host loses ownership before it can confirm the result, the row remains available for recovery after lease expiry. Ordinary execution is still at least once.
+
 SQL Server and other lifecycle-aware providers restore paused workers as paused. Lifecycle stores enforcing execution limits should keep a live `Pausing` worker's reservation until the executor exits. On lease handoff, claim ownership of a saved pause, suspension or terminal cleanup independently of execution capacity. Reserve capacity before resuming execution. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
 
 Executor code receives the normal `CancellationToken` for cooperative shutdown, and can distinguish interruption from API cancellation through `IWorkExecutionContext.IsInterrupted` and `IWorkExecutionContext.InterruptionReason`:

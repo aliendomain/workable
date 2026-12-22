@@ -1491,6 +1491,8 @@ public sealed class WorkflowRuntimeInternalsShould
     [InlineData("different-step")]
     [InlineData("lease")]
     [InlineData("unversioned")]
+    [InlineData("conflict")]
+    [InlineData("unavailable")]
     public async Task RemoteChildCanPublishOnlyItsOwnLeasedResultWithoutAdoptingTheParent(string scenario)
     {
         var workflow = CreateWorkflow(
@@ -1501,22 +1503,49 @@ public sealed class WorkflowRuntimeInternalsShould
         run.MarkStepCompleted("dispatch", [scenario == "different-worker" ? WorkerId.New() : id]);
         var saved = run.ToPersistenceRecord("workflow-tests") with { RunRevision = scenario == "unversioned" ? null : 3 };
         if (scenario == "fingerprint") saved = saved with { DefinitionFingerprint = "old" };
-        var store = new RawWorkflowPersistenceStore([saved], _ => Task.CompletedTask);
+        var attempts = 0;
+        var store = new RawWorkflowPersistenceStore([saved], _ =>
+        {
+            if (++attempts == 1)
+            {
+                if (scenario == "conflict") throw new WorkflowPersistenceConflictException(run.Id);
+                if (scenario == "unavailable")
+                    throw new WorkPersistenceStoreUnavailableException("Receipt unavailable", new TimeoutException());
+            }
+            return Task.CompletedTask;
+        });
         var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
             _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
         var child = CreateSnapshot(id, WorkerState.Completed,
             new HashSet<WorkIdentifier> { new("workflow-run", scenario == "identifier" ? "bad" : run.Id.ToString()) },
             new WorkflowProvenance(run.Id, run.DefinitionName, scenario == "different-step" ? "ready" : "dispatch"));
         var lease = new WorkQueueDurabilityLease(scenario == "lease" ? WorkerId.New() : id, "peer", "lease");
-        await runtime.ObserveFinalWorkflowChild(child, CancellationToken.None, lease);
-        Assert.Null(runtime.Get(run.Id));
-        if (scenario != "match")
+        var publication = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None, lease);
+        if (scenario is not ("match" or "unavailable"))
         {
-            Assert.Empty(store.UpsertedRuns);
+            var rejected = await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => publication);
+            Assert.Equal(lease, Assert.Single(rejected.Leases));
+            Assert.Null(runtime.Get(run.Id));
+            if (scenario == "conflict")
+            {
+                Assert.Single(store.UpsertedRuns);
+                Assert.Equal(2, store.ListCalls);
+            }
+            else Assert.Empty(store.UpsertedRuns);
             return;
         }
 
-        var written = Assert.Single(store.UpsertedRuns);
+        await publication;
+        Assert.Null(runtime.Get(run.Id));
+        if (scenario == "unavailable")
+        {
+            Assert.Equal(3, store.ListCalls);
+            Assert.Equal(2, store.UpsertedRuns.Count);
+            Assert.Equal(store.UpsertedRuns[0].ChildReceipts, store.UpsertedRuns[1].ChildReceipts);
+            Assert.Equal(store.UpsertedRuns[0].ReceiptLeases, store.UpsertedRuns[1].ReceiptLeases);
+        }
+        else Assert.Single(store.UpsertedRuns);
+        var written = store.UpsertedRuns.Last();
         Assert.Equal(3, written.RunRevision);
         Assert.Equal(saved.Steps, written.Steps);
         Assert.Equal(saved.Status, written.Status);

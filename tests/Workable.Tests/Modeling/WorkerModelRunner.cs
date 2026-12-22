@@ -14,7 +14,7 @@ internal sealed record ModelFailure(int Step, Command Command, WorkerModel Expec
 internal sealed class WorkerModelRunner
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
-    private IWorkerHandle handle = null!;
+    private IWorkerHandle? handle;
     private Task<WorkCompletion> waiting = null!;
     private Attempt? attempt;
     private readonly ModelClock clock = new();
@@ -150,7 +150,7 @@ internal sealed class WorkerModelRunner
             {
                 // A manual worker's original queue waiter must survive its first Start.
                 // Only a restart after a settled attempt needs a fresh wait.
-                this.waiting = this.handle.WaitForCompletion();
+                this.waiting = this.CurrentHandle.WaitForCompletion();
             }
         }
         else
@@ -219,7 +219,11 @@ internal sealed class WorkerModelRunner
         Assert.Equal(expected.Calls, Volatile.Read(ref this.calls));
     }
 
-    private WorkerId Id => this.handle.WorkerId!.Value;
+    private IWorkerHandle CurrentHandle => this.handle
+        ?? throw new InvalidOperationException("The model must enqueue a worker before issuing a worker command.");
+
+    private WorkerId Id => this.CurrentHandle.WorkerId
+        ?? throw new InvalidOperationException("The accepted model worker has no ID.");
 
     private void Compare(WorkerSnapshot? actual, WorkerModel expected)
     {

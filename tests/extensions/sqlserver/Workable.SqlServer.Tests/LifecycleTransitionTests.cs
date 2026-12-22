@@ -462,9 +462,10 @@ public sealed partial class WorkableSqlServerPersistenceTests
             }
             else
             {
-                Assert.NotNull(occurrence.WorkerId);
-                Assert.NotEqual(original, occurrence.WorkerId);
-                await TestEventually.Until(() => executions.Contains(occurrence.WorkerId.Value), "Expected replayed execution.");
+                var workerId = occurrence.WorkerId
+                    ?? throw new Xunit.Sdk.XunitException("Expected the accepted occurrence to identify its worker.");
+                Assert.NotEqual(original, workerId);
+                await TestEventually.Until(() => executions.Contains(workerId), "Expected replayed execution.");
             }
             await store.CompleteClaim(new(null, schedule, claim.LeaseId, CreateSqlOccurrence(schedule, claim, due, original),
                 WorkScheduleStatus.Completed, null, 100_000, 67_108_864));

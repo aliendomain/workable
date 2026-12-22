@@ -232,7 +232,8 @@ public sealed class WorkflowScheduleTests
                 var count = retries.ContainsKey(item) || (!pauseBeforeExpansion && published.ContainsKey(item)) ? 2 : 1;
                 Assert.Equal(Enumerable.Repeat(Id(item), count), attempts.ToArray());
             }
-            Assert.Single(calls["finish"]);
+            Assert.True(calls.TryGetValue("finish", out var finishCalls));
+            Assert.Single(finishCalls);
         }
         finally
         {

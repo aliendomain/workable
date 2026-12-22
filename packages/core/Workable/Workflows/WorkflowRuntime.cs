@@ -832,17 +832,16 @@ internal sealed class WorkflowRuntime
                         throw new InvalidOperationException(
                             $"Workflow run '{run.Id.Value:D}' became final while its '{action}' action gate was held.");
                     }
+
+                    // Signal before releasing the run gate. Otherwise a queued
+                    // dispatch can acquire it after acceptance with a live token.
+                    ApplyControlRequest(control, action, storedActionContext);
                 },
                 CancellationToken.None);
         }
-
-        if (action == WorkflowAction.Cancel)
-        {
-            control.RequestCancelWithContext(storedActionContext);
-        }
         else
         {
-            control.RequestPause();
+            ApplyControlRequest(control, action, storedActionContext);
         }
 
         this.workflowEvents.ActionAccepted(outcomeSnapshot, action, requestContext);
@@ -1514,10 +1513,10 @@ internal sealed class WorkflowRuntime
         if (lease is not null && workflow?.Definition.Coordination.IsDurable == true &&
             (run is null || !run.StepContainsWorker(provenance.StepName, worker.Id)))
         {
-            if (HasExactWorkflowRunIdentifier(worker, provenance.RunId))
-            {
-                await this.persistence.PublishClaimedChild(provenance, this.Fingerprint(workflow), receipt, lease);
-            }
+            if (!HasExactWorkflowRunIdentifier(worker, provenance.RunId))
+                throw new WorkQueueDurabilityLeaseLostException(lease);
+
+            await this.PublishRemoteChild(provenance, this.Fingerprint(workflow), receipt, lease);
             return;
         }
 
@@ -1562,6 +1561,38 @@ internal sealed class WorkflowRuntime
         }
 
         await this.TryAutoResumeBlockedRunSafely(run.Id);
+    }
+
+    private async Task PublishRemoteChild(WorkflowProvenance child, string fingerprint,
+        WorkflowChildReceipt receipt, WorkQueueDurabilityLease lease)
+    {
+        // The peer may have no local run or retention callback for this child.
+        // Keep the original result and lease, releasing the parent gate between
+        // attempts. Each attempt reads back before writing, including after a lost ack.
+        var lifetime = this.GetExecutionLifetimeToken();
+        var delay = AutoResumeRetryInitialDelay;
+        while (true)
+        {
+            try
+            {
+                await this.persistence.PublishClaimedChild(child, fingerprint, receipt, lease);
+                return;
+            }
+            catch (WorkflowPersistenceConflictException)
+            {
+                // SQL reports a replaced lease as a revision conflict. Readback
+                // has already failed to confirm the result or a newer revision.
+                throw new WorkQueueDurabilityLeaseLostException(lease);
+            }
+            catch (Exception error) when (error is TimeoutException or WorkPersistenceStoreUnavailableException)
+            {
+                this.logger.LogWarning(error,
+                    "Retrying workflow receipt for remote child {WorkerId} in run {WorkflowRunId}.",
+                    receipt.WorkerId.Value, child.RunId.Value);
+                await Task.Delay(delay, lifetime);
+                delay = NextAutoResumeRetryDelay(delay);
+            }
+        }
     }
 
     private async Task TryAutoResumeBlockedRunSafely(WorkflowRunId runId)
@@ -2201,8 +2232,8 @@ internal sealed class WorkflowRuntime
 
     private IReadOnlyList<WorkMessage> ValidateDispatchDurability(RegisteredWorkflow workflow)
     {
-        var durable = workflow.Definition.Coordination.IsDurable;
-        if (durable && this.persistence.SupportsTransactionalReceipts) return [];
+        var isDurable = workflow.Definition.Coordination.IsDurable;
+        if (isDurable && this.persistence.SupportsTransactionalReceipts) return [];
 
         var messages = new List<WorkMessage>();
         foreach (var step in WorkflowExecutionSupport.FlattenSteps(workflow.Steps))
@@ -2216,13 +2247,13 @@ internal sealed class WorkflowRuntime
             if (work is null || this.getRegisteredWork(work.Name) is not { } registered) continue;
 
             var coordination = registered.DefaultRuntimePlan.Configuration.Coordination;
-            if (durable && coordination.Durability.CompleteDurably)
+            if (isDurable && coordination.Durability.CompleteDurably)
             {
                 return [WorkMessage.Error("workable.workflow.transactional_receipts_required",
                     $"Step '{step.Name}' uses CompleteDurably and requires ITransactionalWorkflowReceiptStore.",
                     "workflow.coordination")];
             }
-            if (!durable && coordination.IsDurabilityEnabled)
+            if (!isDurable && coordination.IsDurabilityEnabled)
             {
                 messages.Add(WorkMessage.Error(
                     "workable.workflow.child_durability_requires_durable_workflow",

@@ -132,7 +132,10 @@ internal sealed class SqlTestTransport : IAsyncDisposable
                 else sessions.Add(this.Relay(client, token));
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            Debug.WriteLine("SQL test transport stopped accepting connections.");
+        }
         finally
         {
             await Task.WhenAll(sessions);
@@ -154,9 +157,12 @@ internal sealed class SqlTestTransport : IAsyncDisposable
             downstream.Dispose();
             await Task.WhenAll(request, reply);
         }
-        catch (OperationCanceledException) when (session.IsCancellationRequested) { }
-        catch (ObjectDisposedException) when (session.IsCancellationRequested) { }
-        catch (IOException) when (session.IsCancellationRequested) { }
+        catch (Exception error) when (session.IsCancellationRequested &&
+            error is OperationCanceledException or ObjectDisposedException or IOException)
+        {
+            // Closing either stream can interrupt the other pump during an intentional cut.
+            Debug.WriteLine($"SQL test relay stopped during teardown ({error.GetType().Name}).");
+        }
     }
 
     private async Task Pump(Stream from, Stream to, int side, CancellationToken token)

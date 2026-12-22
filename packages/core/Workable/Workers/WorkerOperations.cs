@@ -1683,7 +1683,18 @@ internal sealed class WorkerOperations :
         var lease = snapshot.State == WorkerState.Completed && worker.Configuration.Coordination.Durability.CompleteDurably
             ? null
             : worker.LifecycleLease;
-        await this.workflowChildFinalizationObserver(snapshot, cancellationToken, lease, worker.HasCommittedWorkflowReceipt);
+        try
+        {
+            await this.workflowChildFinalizationObserver(snapshot, cancellationToken, lease, worker.HasCommittedWorkflowReceipt);
+        }
+        catch (WorkQueueDurabilityLeaseLostException error) when (lease is not null && error.Leases.Contains(lease))
+        {
+            // No durable receipt and no authority to delete the row. Stop renewing
+            // this exact lease so another owner can recover it after expiry.
+            this.persistence.HandleLostLeases(error);
+            this.ForgetWorkerAfterLeaseLoss(worker);
+            throw;
+        }
     }
 
     private async Task ObserveWorkflowChildPurged(WorkerRecord worker, CancellationToken cancellationToken)
@@ -1836,7 +1847,10 @@ internal sealed class WorkerOperations :
                 await this.persistence.CheckWorkflowCancellations(inspect, this.CancelWorkflowChild, token);
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            this.logger.LogDebug("Stopped monitoring workflow cancellations during shutdown.");
+        }
     }
 
     private Task CancelWorkflowChild(WorkerRecord worker, CancellationToken token)

@@ -422,9 +422,12 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
     }
 
     private Task ReleaseUnusedReservation(WorkQueueDurabilityEntry? ready, CancellationToken token)
-        => ready?.Configuration.Coordination.IsPersistentConcurrencyEnabled == true
-            ? this.ReturnReservation(ready.Lease, token)
-            : Task.CompletedTask;
+    {
+        if (ready is null || !ready.Configuration.Coordination.IsPersistentConcurrencyEnabled)
+            return Task.CompletedTask;
+
+        return this.ReturnReservation(ready.Lease, token);
+    }
 
     private async Task ReturnReservation(WorkQueueDurabilityLease lease, CancellationToken token)
     {
