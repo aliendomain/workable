@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace Workable;
 
+// Permanent for this registration. Other rows in the SQL claim may still be compatible.
+internal sealed class WorkerRecoveryIncompatibleException(string message) : InvalidOperationException(message);
+
 internal sealed partial class WorkerRecord
 {
     private IWorkLifecycleStore? lifecycleStore;
@@ -12,6 +15,10 @@ internal sealed partial class WorkerRecord
     private static readonly System.Diagnostics.Metrics.Counter<long> Changes = LifecycleMeter.CreateCounter<long>("workable.worker.lifecycle.changes");
 
     internal SemaphoreSlim LifecycleLock { get; } = new(1, 1);
+    internal TimeProvider DeadlineClock { get; set; } = TimeProvider.System;
+    internal Task FailureRetention { get; set; } = Task.CompletedTask;
+    internal WorkQueueDurabilityLease? LifecycleLease => this.lifecycleLease;
+    internal Func<CancellationToken, Task>? CheckWorkflowExecution { get; set; }
     internal bool HasLifecycle => this.lifecycleStore is not null;
     private TaskCompletionSource? deadlineChanged;
 
@@ -32,17 +39,24 @@ internal sealed partial class WorkerRecord
     internal bool HasRecoveredDelay { get; private set; }
     internal WorkRecovery Recovery => Volatile.Read(ref this.recovery);
 
+    // Waiting follows a settled occurrence. Only the consecutive failure count
+    // survives a handoff. A successful occurrence resets it, even after retries.
+    private static WorkerState StoppedRecurrenceState(WorkRecovery wait)
+        => wait.Failures > 0 ? WorkerState.Failed : WorkerState.Completed;
+
     internal async Task Recover(IWorkLifecycleStore? store, WorkQueueDurabilityLease lease, CancellationToken token,
-        WorkRecovery? claimed = null, CancellationToken systemLifetime = default)
+        WorkRecovery? claimed = null, CancellationToken systemLifetime = default,
+        WorkApprovalHistoryOptions? parentCancellation = null)
     {
         var policy = this.Configuration.Lifecycle;
         if (store is null)
         {
-            if (policy.IsEnabled)
+            if (policy.IsEnabled || this.Work.Definition.Configuration.Lifecycle.IsEnabled)
             {
-                throw new InvalidOperationException("This worker requires lifecycle persistence.");
+                throw new WorkerRecoveryIncompatibleException("This worker requires lifecycle persistence.");
             }
 
+            if (parentCancellation is not null) this.State = WorkerState.Canceled;
             return;
         }
 
@@ -57,11 +71,34 @@ internal sealed partial class WorkerRecord
 
         if (policy != this.Work.Definition.Configuration.Lifecycle || saved is not null && saved.Version != policy.Version)
         {
-            throw new InvalidOperationException("The stored worker lifecycle policy does not match the registered definition.");
+            throw new WorkerRecoveryIncompatibleException(
+                $"Stored lifecycle policy (version {policy.Version}, recovery {saved?.Version}) does not match the registered policy (version {this.Work.Definition.Configuration.Lifecycle.Version}).");
+        }
+
+        // Check saved overrides before advancing any transition on behalf of the previous owner.
+        if (saved?.Configuration is { } changes && !this.Reconfigure(changes, this.Revision).IsAccepted)
+        {
+            throw new WorkerRecoveryIncompatibleException("The saved worker settings are incompatible with the registered definition.");
         }
 
         this.recovery = saved ?? new WorkRecovery(Version: policy.Version);
-        if (saved is null && policy.RequireApproval)
+        // A terminal parent is authoritative. Do not synthesize a new approval,
+        // resume a timer or apply a pending restart while reclaiming this child.
+        if (parentCancellation is not null && saved?.State is not (WorkerState.Completed or WorkerState.Canceled))
+        {
+            var prior = this.recovery;
+            var now = this.DeadlineClock.GetUtcNow();
+            var audit = prior.Suspension is { IsApproval: true } request
+                ? this.CreateApprovalRecord(parentCancellation, request, "Withdrawn",
+                    WorkRequestContext.Create(WorkInvocationChannel.InProcess).Actor, "Workflow canceled", now)
+                : null;
+            await this.Commit(prior with
+            {
+                State = WorkerState.Canceled, Revision = prior.Revision + 1, Sequence = prior.Sequence + 1,
+                Suspension = null, DueAt = null, Retry = 0,
+            }, audit, "workflow-canceled", token);
+        }
+        else if (saved is null && policy.RequireApproval)
         {
             var request = new WorkSuspension(Guid.NewGuid(), this.RequestContext.Description ?? this.Work.Definition.Name,
                 true, this.CreatedAt, this.CreatedAt + policy.ApprovalLifetime);
@@ -69,39 +106,39 @@ internal sealed partial class WorkerRecord
         }
 
         // A replacement owner has no executor to unwind. Finish the previous owner's pause.
-        if (saved?.State == WorkerState.Pausing)
+        if (this.recovery.State == WorkerState.Pausing)
         {
-            await this.Commit(saved with { State = WorkerState.Paused }, null, "paused", token, token);
+            await this.Commit(this.recovery with { State = WorkerState.Paused }, null, "paused", token, token);
         }
 
         var current = this.recovery;
-        if (current.Configuration is { } changes && !this.Reconfigure(changes, this.Revision).IsAccepted)
-        {
-            throw new InvalidOperationException("The saved worker settings are incompatible with the registered definition.");
-        }
 
         // A live wait may have saved the disabled configuration just before shutdown.
         if (current.State == WorkerState.Waiting && current.Configuration?.Recurrence is { IsEnabled: false })
         {
-            await this.Commit(current with { State = WorkerState.Completed, DueAt = null, Sequence = current.Sequence + 1 },
-                null, "completed", token, token);
+            var stopped = StoppedRecurrenceState(current);
+            await this.Commit(current with { State = stopped, DueAt = null, Sequence = current.Sequence + 1 },
+                null, stopped == WorkerState.Failed ? "failed" : "completed", token, token);
             current = this.Recovery;
         }
 
         this.Revision = current.Revision;
         this.StateSequence = current.Sequence;
         this.iterationSequence = current.Iteration;
-        if (current.State is WorkerState.Paused or WorkerState.Suspended or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Canceled or WorkerState.Completed)
+        if (current.State is WorkerState.Paused or WorkerState.Suspended or WorkerState.Waiting or WorkerState.Retrying or WorkerState.Canceled or WorkerState.Completed or WorkerState.Failed)
         {
-            this.State = current.State.Value;
+            // A ready claim can carry a committed failure before RetainFailed
+            // ran. Start its failure deadline now, preserving an existing FailedAt.
+            if (current.State == WorkerState.Failed) this.SetStateLocked(WorkerState.Failed);
+            else this.State = current.State.Value;
             this.HasRecoveredDelay = this.State is WorkerState.Waiting or WorkerState.Retrying;
-            if (this.HasRecoveredDelay || this.State == WorkerState.Completed)
+            if (this.HasRecoveredDelay || this.State is WorkerState.Completed or WorkerState.Failed)
             {
                 this.lastIterationSequence = current.Iteration;
             }
 
             this.nextRunAt = current.DueAt;
-            this.retryAttempt = current.Retry == 0 ? null : current.Retry;
+            this.retryAttempt = this.State == WorkerState.Retrying && current.Retry > 0 ? current.Retry : null;
         }
     }
 
@@ -135,7 +172,7 @@ internal sealed partial class WorkerRecord
         {
             Configuration = settings, Revision = this.Revision,
             Sequence = stopRecurrence ? this.StateSequence + 1 : this.StateSequence,
-            State = stopRecurrence ? WorkerState.Completed : this.Recovery.State,
+            State = stopRecurrence ? StoppedRecurrenceState(this.Recovery) : this.Recovery.State,
             DueAt = stopRecurrence ? null : this.Recovery.DueAt,
         }, null, "reconfigured", CancellationToken.None, this.systemLifetime);
     }
@@ -218,7 +255,8 @@ internal sealed partial class WorkerRecord
         }
 
         static bool CanReconcile(Exception exception)
-            => exception is not WorkQueueDurabilityLeaseLostException && WorkerLifecycleExceptions.IsNonCritical(exception);
+            => exception is not (WorkQueueDurabilityLeaseLostException or WorkflowPersistenceConflictException { CanceledChild: not null })
+                && WorkerLifecycleExceptions.IsNonCritical(exception);
     }
 
     internal async Task PersistProgress(WorkerState state, int retry, int failures, CancellationToken token, DateTimeOffset? due = null)
@@ -289,7 +327,7 @@ internal sealed partial class WorkerRecord
         var action = request.Action;
         var pending = this.Recovery.Suspension;
         var policy = this.Configuration.Lifecycle;
-        var now = DateTimeOffset.UtcNow;
+        var now = this.DeadlineClock.GetUtcNow();
         if (this.CheckRevision(action, revision) is { } conflict)
         {
             return conflict;
@@ -323,7 +361,15 @@ internal sealed partial class WorkerRecord
         var audit = pending.IsApproval
             ? this.CreateApprovalRecord(history, pending, decision, actor.Actor, request.Reason, now)
             : null;
-        await this.Commit(next, audit, decision, token, expire ? token : null);
+        try
+        {
+            await this.Commit(next, audit, decision, token, expire ? token : null);
+        }
+        catch (WorkflowPersistenceConflictException cancellation) when (cancellation.CanceledChild == this.Id)
+        {
+            return WorkActionOutcome.Invalid(action, this.ToSnapshot(),
+                [WorkMessage.Error("workable.workflow.canceled", "Workflow cancellation prevents this decision.")]);
+        }
         lock (this.sync)
         {
             this.ApplyAcceptedTransitionLocked(WorkerStateTransition.Accepted(action, WorkerState.Suspended, state));

@@ -4,15 +4,15 @@
 
 ## Overview
 
-Work begins when a caller queues a known work definition. The queue resolves the definition, checks whether the current invocation channel is allowed, creates a worker, and returns a handle according to the worker's start policy. After acceptance, the worker belongs to the Workable system; the caller may keep the handle, await it later, or discard it.
+Work begins when a caller queues a known work definition. The queue resolves the definition, checks whether the current invocation channel is allowed, and returns a handle after acceptance or the requested in-memory start or completion wait. Once Workable accepts the worker, the caller may keep the handle, await it later, or discard it.
 
-The queue cancellation token applies only to accepting the queue request. Execution uses Workable's system lifetime and per-worker cancellation, so caller-scoped cancellation, for example from a controller action, does not cancel already accepted work.
+The queue cancellation token can cancel acceptance or the caller's in-memory wait for start or completion. Execution uses Workable's system lifetime and per-worker cancellation, so caller-scoped cancellation, for example from a controller action, does not cancel already accepted work.
 
 These diagrams show the normal run-once path in smaller parts. The execution engine also includes dispatch, idempotency, concurrency, durability, and retention coordinators; those are described in [Execution Engine](execution-engine.md).
 
 ## Queue Acceptance
 
-Queue acceptance resolves work, validates that the invocation channel is allowed, validates the effective runtime configuration, and applies coordination before returning to the caller. Non-durable acceptance creates a queued worker record after any required persistence-backed idempotency reservation succeeds, publishes the queued event, submits a scheduling request when the start policy starts work automatically, and then waits according to the configured start policy. Durable acceptance persists the queue entry first; the durable reader publishes the queued event and schedules the worker when the persisted row materializes in memory.
+Queue acceptance resolves work, validates that the invocation channel is allowed, validates the effective runtime configuration, and applies coordination before returning to the caller. Non-durable acceptance creates a queued worker record after any required persistence-backed idempotency reservation succeeds, publishes the queued event, submits a scheduling request when the start policy starts work automatically, and then waits according to the configured start policy. Durable enqueue returns after the store accepts the write. The durable reader publishes the queued event and applies the start policy after the committed row materializes. See [durable acceptance](../guides/configuration/start.md#durable-acceptance).
 
 ```mermaid
 sequenceDiagram
@@ -202,7 +202,7 @@ sequenceDiagram
 
 ## Shutdown
 
-When a system stops, it stops accepting new queue requests, interrupts queued, running, waiting, and retrying workers, stops the dispatcher, stops the retention scheduler, and waits for the shutdown grace period. By default, hosted systems derive that grace period from the .NET generic host shutdown timeout; outside a host, the fallback is 15 seconds. If a worker does not complete after interruption within that allowance, Workable marks the worker as interrupted with a forced-interruption message and continues shutdown. Stop results include the grace period plus snapshots, summaries, and names for workers that had to be force-completed during shutdown. Once interruption handling is complete, Workable cancels the system execution lifetime, flushes durability background work, and clears in-memory worker and iteration records for the system.
+When a system stops, it stops accepting new queue requests, interrupts queued, running, waiting, and retrying workers, stops the dispatcher, stops the retention scheduler, and waits for the shutdown grace period. By default, hosted systems derive that grace period from the .NET generic host shutdown timeout; outside a host, the fallback is 15 seconds. If a worker does not complete after interruption within that allowance, Workable marks the worker as interrupted with a forced-interruption message and continues shutdown. Stop results include the grace period plus snapshots, summaries, and names for workers that had to be force-completed during shutdown. Once interruption handling is complete, Workable cancels the system execution lifetime, waits for in-progress workflow child finalization, flushes durability background work, and clears in-memory worker and iteration records for the system.
 
 Shutdown interruption is not the same as API cancellation. `WorkAction.Cancel` is an explicit final state and publishes the normal cancel/canceled action and completion events. Shutdown interruption records `WorkerState.Interrupted`, publishes `worker.interrupted`, and leaves durable queue rows eligible for replay after lease expiry.
 
@@ -306,7 +306,7 @@ Hosts can use lifecycle observers to coordinate external resources, mirror stop 
 ## Ownership Rules
 
 - Accepted workers continue running even when the caller discards the `WorkerHandle`.
-- The queue cancellation token only cancels queue acceptance before a worker is accepted.
+- After acceptance, canceling the queue token ends only the caller's wait.
 - The dispatcher starts accepted workers outside the caller's execution context.
 - Work execution uses Workable-owned cancellation, including pause, cancel, shutdown interruption, and runtime policy cancellation.
 - Shutdown stops accepting new queue requests before interruption begins. New queue requests return `WorkQueueStatus.Invalid` with `workable.system.stopping`.

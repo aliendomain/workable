@@ -13,6 +13,26 @@ internal sealed class WorkerExecutionAttemptRunner(
         var execution = invocationTask.IsCompletedSuccessfully
             ? ExecutionCapture.Completed(invocationTask.Result)
             : await CaptureIncompleteExecution(invocationTask).ConfigureAwait(false);
+        if (worker.ResolveWorkflowCompletion is { } resolve &&
+            (execution.Exception is null || WorkerLifecycleExceptions.IsNonCritical(execution.Exception)))
+        {
+            worker.ResolveWorkflowCompletion = null;
+            var committed = await resolve();
+            if (committed is not null)
+            {
+                worker.HasCommittedWorkflowReceipt = true;
+                return WorkerExecutionAttempt.Completed(committed);
+            }
+
+            worker.AbandonWorkflowCompletion();
+            if (execution.InvocationResult is { Result.HasErrors: false })
+            {
+                return WorkerExecutionAttempt.Completed(WorkExecutionResult.Failure(
+                    [WorkMessage.Error("workable.workflow.transaction_rolled_back",
+                        "The executor returned success without committing its workflow child result.")]));
+            }
+        }
+
         if (execution.InvocationResult is { } invocation)
         {
             return invocation.RequestedFailureIsTransient
@@ -20,7 +40,10 @@ internal sealed class WorkerExecutionAttemptRunner(
                 : WorkerExecutionAttempt.Completed(invocation.Result);
         }
 
-        if (execution.WasCanceled)
+        // The executor has unwound its business transaction. A remote parent
+        // that already canceled this exact child wins over exception retry.
+        if (execution.WasCanceled ||
+            execution.Exception is WorkflowPersistenceConflictException conflict && conflict.CanceledChild == worker.Id)
         {
             throw new OperationCanceledException(cancellationToken);
         }

@@ -12,6 +12,10 @@ For example, after 2.0.0 a compatible optimization can ship as 2.0.1, a compatib
 
 For each release, set `PackageVersion` in [Directory.Build.props](Directory.Build.props), add `releases/<version>.md` and link it below. Pass the same version to the [NuGet publish workflow](.github/workflows/publish-nuget.yml). The assembly version is managed separately.
 
+## Upcoming
+
+- [3.0.0](releases/3.0.0.md) - Transactional workflow results, distributed joins, cancellation of unfinished children, durable worker recovery and recurrence fixes. Includes breaking changes for transactional workflow children and a SQL Server workflow schema upgrade.
+
 ## Releases
 
 - [2.0.0](releases/2.0.0.md) - Durable recovery, checkpoints, suspension, approvals and audit retention, SQL scheduling and queue performance improvements

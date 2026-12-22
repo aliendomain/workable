@@ -71,12 +71,13 @@ internal sealed class WorkInitializationExecutor(IServiceProvider rootServices)
                 : UnavailableChildWorkQueueService.Instance);
         try
         {
-            return await this.RunInitializer(
-                registration,
-                context,
-                scope.ServiceProvider,
-                worker.Input,
-                cancellationToken);
+            var initializer = registration.InitializerFactory(scope.ServiceProvider);
+            if (worker.CheckWorkflowExecution is { } check)
+            {
+                await check(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return await registration.Invoke(initializer, context, worker.Input, cancellationToken);
         }
         finally
         {
@@ -85,16 +86,5 @@ internal sealed class WorkInitializationExecutor(IServiceProvider rootServices)
                 workContext.RevokeChildExecution();
             }
         }
-    }
-
-    private async Task<WorkExecutionResult> RunInitializer(
-        WorkInitializationRegistration registration,
-        IWorkExecutionContext context,
-        IServiceProvider services,
-        WorkInput? input,
-        CancellationToken cancellationToken)
-    {
-        var initializer = registration.InitializerFactory(services);
-        return await registration.Invoke(initializer, context, input, cancellationToken);
     }
 }

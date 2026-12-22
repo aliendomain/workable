@@ -421,7 +421,7 @@ Starting a system runs the normal system startup behavior. Work definition sourc
 
 Lifecycle routes require the system-level `ControlSystem` permission or `SystemAdministrator`.
 
-Stopping a system stops accepting new work, interrupts active workers, waits for the configured shutdown grace period, and then force-completes workers that did not finish cooperatively as `Interrupted`. After shutdown work completes, Workable clears in-memory worker and iteration records for that system. The stop response includes the shutdown grace period and retained worker rows, names, and summaries only for definitions the caller may read. `ControlSystem` authorizes the lifecycle transition but does not grant read access to hidden worker inputs, outputs, actors, identifiers, messages, or shutdown metadata.
+Stopping a system stops accepting new work, interrupts active workers, waits for the configured shutdown grace period, and then force-completes workers that did not finish cooperatively as `Interrupted`. Graceful shutdown waits for in-progress workflow child finalization before flushing queue cleanup and clearing in-memory worker and iteration records for that system. The stop response includes the shutdown grace period and retained worker rows, names, and summaries only for definitions the caller may read. `ControlSystem` authorizes the lifecycle transition but does not grant read access to hidden worker inputs, outputs, actors, identifiers, messages, or shutdown metadata.
 
 ```json
 {

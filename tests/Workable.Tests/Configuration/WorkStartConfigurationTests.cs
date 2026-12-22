@@ -329,6 +329,75 @@ public sealed class WorkStartConfigurationTests
         Assert.True((await second.WaitForCompletion()).IsCompletedSuccessfully);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData(WorkAction.Pause)]
+    [InlineData(WorkAction.Cancel)]
+    public async Task DeferredStartWaitSeparatesCallerCancellationFromOperatorControl(WorkAction? action)
+    {
+        var entered = CreateSignal();
+        var release = CreateSignal();
+        var calls = 0;
+        await using var system = new ServiceCollection()
+            .AddWorkableSystem(builder => builder.AddWork(WorkDefinition.Create("wait"), async (_, _, token) =>
+            {
+                Interlocked.Increment(ref calls);
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+                return WorkExecutionResult.Success();
+            }, config => config.ReturnAfterStarted().LimitConcurrency(1,
+                limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart)))
+            .BuildServiceProvider().GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        using var caller = new CancellationTokenSource();
+        var timeout = TimeSpan.FromSeconds(5);
+        var first = await system.Queue.Enqueue("wait").WaitAsync(timeout);
+        await entered.Task.WaitAsync(timeout);
+        var pending = system.Queue.Enqueue("wait", cancellationToken: caller.Token);
+        try
+        {
+            // The list projection can still show the first worker as queued
+            // after its executor entered. Identify the second request by ID.
+            var firstId = RequiredWorkerId(first);
+            var second = await TestEventually.UntilNotNull(async () =>
+                (await system.Query.Workers(new WorkerCriteria(Take: 2))).Workers
+                    .SingleOrDefault(w => w.Id != firstId && w.State == WorkerState.Queued));
+            Assert.False(pending.IsCompleted);
+            if (action.HasValue)
+            {
+                var queued = RequiredWorker(await system.Query.Worker(second.Id));
+                Assert.True((await system.Workers.Execute(queued.Version, action.Value)).IsAccepted);
+                var handle = await pending.WaitAsync(timeout);
+                Assert.True(handle.QueueOutcome.IsAccepted);
+                Assert.Equal(second.Id, handle.WorkerId);
+                Assert.Equal(action == WorkAction.Pause ? WorkCompletionStatus.Paused : WorkCompletionStatus.Canceled,
+                    (await handle.WaitForCompletion().WaitAsync(timeout)).Status);
+            }
+            else
+            {
+                caller.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(timeout));
+                Assert.Equal(WorkerState.Queued, RequiredWorker(await system.Query.Worker(second.Id)).State);
+            }
+
+            Assert.Equal(1, calls);
+            Assert.Equal(WorkerState.Running, RequiredWorker(await system.Query.Worker(firstId)).State);
+            release.SetResult();
+            Assert.True((await first.WaitForCompletion().WaitAsync(timeout)).IsCompletedSuccessfully);
+            await system.WaitForWorkerState(second.Id, action switch
+            {
+                WorkAction.Pause => WorkerState.Paused,
+                WorkAction.Cancel => WorkerState.Canceled,
+                _ => WorkerState.Completed,
+            });
+            Assert.Equal(action.HasValue ? 1 : 2, calls);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
     private static WorkConfiguration StartConfiguration(WorkStartPolicy policy)
         => WorkConfiguration.Default with
         {

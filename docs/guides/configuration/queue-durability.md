@@ -6,6 +6,8 @@ For configuration source order, precedence, and override rules that apply to eve
 
 `QueueDurably()` selects persistent coordination storage automatically. It does not enable idempotency by itself. `CompleteDurably()` enables transaction-bound completion and also requires persistent coordination.
 
+Durable enqueue returns after the store accepts the write, even with `ReturnAfterStarted()` or `ReturnAfterCompleted()`. Commit any caller-owned transaction before waiting. See [durable acceptance](start.md#durable-acceptance) for handle locality and cancellation.
+
 ## Settings
 
 | Setting | Default | Description |
@@ -237,6 +239,36 @@ Durable completion requires a persisted Workable row to complete. That row can c
 
 Durable completion is not supported for recurring work yet. A successful recurring iteration is not final worker completion, and a later external stop does not happen inside the executor's transaction.
 
+### Transactional workflow results
+
+For a durable workflow child using `CompleteDurably`, the business write, lease-checked queue deletion and successful receipt must share one transaction. A host waiting on the join can read that receipt even if the executor never returns. A crash before commit rolls back all three changes. After lease expiry, the worker can run again under its original ID if the parent still permits execution.
+
+When a committed parent cancellation prevents staging, roll back and propagate the conflict. The worker can then finish as canceled without being retained as an executor failure. This also applies while a running parent is waiting for acknowledgment of the saved cancellation request.
+
+After a workflow is canceled, every unfinished child must stop. A compatible replacement with a fresh lease checks the versioned parent, graph and exact dispatch. It settles pending approvals, suspensions, checkpoint recovery, retry waits and retained failures as canceled without invoking the executor. A matching success remains completed. A replacement can also finish deleting a queue row left behind after an approval withdrawal committed. Missing or incompatible records cannot authorize execution or destructive cleanup.
+
+Final cleanup follows [worker lifecycle retention](worker-lifecycle.md). Keep any obligation to investigate an external effect in a durable application ledger keyed by worker or operation ID. Cancellation cannot establish whether the operation happened or compensate for it. Reconcile that ledger separately without restarting the child.
+
+When the workflow needs the child's output or messages, construct the result before committing. For example, after writing an invoice inside the transaction, pass its output to the SQL Server helper and return the same result.
+
+```csharp
+var result = WorkExecutionResult.Success(WorkOutput.FromValue(new[] { invoiceId }));
+await context.CompleteDurablyWithSqlServerTransaction(
+    connection, transaction, result, cancellationToken);
+await transaction.CommitAsync(cancellationToken);
+return result;
+```
+
+**Breaking change for transactional `DispatchEach` sources.** Every host must supply the successful result before commit. Each consuming step's selector must resolve to a JSON array. An empty array is valid. A missing payload, malformed JSON, unresolved selector or non-array value fails completion before the queue deletion. Roll back and correct the result before retrying. The overload without a result remains available for children with no fan-out consumers. It records an empty success. Use the result overload whenever you need to keep output or messages.
+
+After the executor returns or throws, Workable reads the committed receipt independently of the business transaction. A matching receipt determines the final result even if the executor reported a timeout, cancellation, failure or different output. A missing receipt allows another attempt only after renewal proves that the original lease survived rollback. A success return after rollback fails the worker. If readback or lease verification fails, Workable interrupts the local worker and leaves recovery to a subsequent claim or workflow restore.
+
+A worker pause or cancel accepted before completion prevents staging. Once staging begins, those worker actions receive a conflict while completion settles. Parent workflow controls remain separate. A child can commit remotely while the parent is paused. Resume uses the saved result. Cancel preserves the business write and prevents downstream dispatch.
+
+Custom persistence providers must support [transactional workflow receipts](../../concepts/abstractions-extension-points.md#transactional-workflow-receipts).
+
+Roll back the entire transaction if completion throws, including after a lease or workflow revision conflict. Only writes enlisted in that transaction share its outcome. An HTTP call or an operation in another database still needs its own replay protection.
+
 ## Shutdown, Cancellation, And Replay
 
 API cancellation and system shutdown have different durability meanings.
@@ -244,6 +276,8 @@ API cancellation and system shutdown have different durability meanings.
 Calling `WorkAction.Cancel` is an explicit final decision. A canceled worker reaches `WorkerState.Canceled`, records `WorkCompletionStatus.Canceled`, and the durable provider deletes the row.
 
 Stopping a Workable system interrupts active work instead. Queued, running, waiting, and retrying workers move through `Interrupting` or `Interrupted`, record `WorkCompletionStatus.Interrupted`, and publish `worker.interrupted`. `Interrupted` is not final, so durable rows are not deleted. If the process stops before the work later completes or is explicitly canceled, another runtime can replay the row after its lease expires.
+
+A workflow child that already finished can still have a receipt write in progress. During graceful shutdown, Workable waits for that write before flushing final queue deletions. A blocked parent can then use the receipt to resume on the next host.
 
 SQL Server and other lifecycle-aware providers restore paused workers as paused. Lifecycle stores enforcing execution limits should keep a live `Pausing` worker's reservation until the executor exits. On lease handoff, claim ownership of a saved pause, suspension or terminal cleanup independently of execution capacity. Reserve capacity before resuming execution. A provider implementing only `IWorkPersistenceStore` replays them as queued. See [worker recovery](worker-lifecycle.md) for retry deadlines, recurring iteration boundaries, checkpoints, suspensions and decisions.
 
@@ -283,7 +317,19 @@ SQL Server stores durable payloads and idempotency reservations in `workable.Wor
 
 Rows are deleted when a worker reaches `Completed` or `Canceled`, or when the worker is purged. Failed and interrupted rows are retained. Failed rows persist their failure time and messages, survive process restart, and remain available for explicit restart or cancellation. Restored failures whose configured auto-cancel deadline has passed are canceled by the normal failed-worker scheduler after startup. Until a retained row is completed or canceled, durable queue rows renew their claimed lease so another process does not restore or replay the same worker; if the process dies, the lease expires and another runtime can claim the row.
 
-Lease ids are fencing tokens. Renewal and final cleanup include the current `LeaseId`; if a provider reports that the lease no longer owns the row, Workable interrupts the local worker with `WorkInterruptionReason.LeaseLost`. Stale executions must not delete or retain a row that another runtime has already claimed.
+Lease ids are fencing tokens. If a provider reports that the lease no longer owns the row, Workable interrupts the local worker with `WorkInterruptionReason.LeaseLost`. Pending failure retention and deletion requests carry the original lease. Losing that lease discards the stale requests, even if the same host later reclaims the worker.
+
+A running host can win a fresh lease for a worker it previously lost. After the interrupted execution settles, Workable can replace its local record with the recovered worker under the same ID. The new record has a higher local revision. Refresh the worker before issuing another command. A shutdown interruption does not qualify for this replacement.
+
+A host checks [application compatibility](worker-lifecycle.md#changing-application-versions) on ready and retained failed claims. For a durable child it checks the registered graph against the saved run and verifies the dispatch includes this worker ID before starting execution. The built-in SQL Server provider can read several parents together. It checks the saved dispatch and live lease again before each initializer and executor invocation, even on a first claim. A missing parent, a graph mismatch, a persisted cancellation request, a canceled parent or a parent failed for a definition mismatch prevents a new start. If validation fails, the worker can be interrupted without recording an executor failure. See [workflow recovery](../workflows.md).
+
+If the host rejects a ready claim because the registration is missing or incompatible, the built-in SQL Server provider releases the unused persistent execution slot. The skipped worker keeps its lease until expiry. Another ready worker in the same group can then progress on the next claim. A lost or delayed release cannot free a replacement owner's slot. Retained failures still compete for execution capacity on explicit restart.
+
+On a workflow child claim, SQL Server reports whether the row had a previous lease. A host reclaiming a child checks for a matching successful receipt, including runs created after the host started. If the receipt is present, it cleans up the queue row under the new lease and skips the executor. A crash before the receipt commits can still cause another execution.
+
+SQL Server requires both a matching `LeaseId` and an unexpired lease for renewal, failure retention, workflow child receipt writes and final cleanup. `CompleteDurably` checks the lease when it deletes the row in the business transaction. The receipt staged in that transaction uses the same ownership check. A peer can use the released capacity as soon as the lease expires, even before another owner claims the expired row.
+
+During a persistence outage, a replacement can own the slot while the original executor is still unwinding. Check cancellation before external effects. Give each operation a stable key and have the destination enforce it or return a receipt. When the outcome requires human review, [suspend the worker for approval](worker-lifecycle.md) and verify the existing result before continuing. After an unconfirmed decision, refresh the request and its audit history before resubmitting.
 
 Custom `IWorkPersistenceStore` providers must round-trip `WorkflowProvenance` from
 `WorkQueueDurabilityEnqueueRequest` through both `WorkQueueDurabilityEntry` and

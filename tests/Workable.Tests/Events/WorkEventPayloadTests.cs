@@ -544,6 +544,7 @@ public sealed class WorkEventPayloadTests
 
         var secondIterationStartedData = RequiredData(secondIterationStarted);
         Assert.Equal("worker.iteration.started", secondIterationStarted.EventType);
+        Assert.Equal(1, secondIterationStartedData.GetProperty("worker").GetProperty("retryAttempt").GetInt32());
         Assert.Equal(2, secondIterationStartedData.GetProperty("iteration").GetProperty("sequence").GetInt64());
         Assert.Equal(2, secondIterationStartedData.GetProperty("iteration").GetProperty("attemptCount").GetInt32());
 
@@ -626,13 +627,13 @@ public sealed class WorkEventPayloadTests
         await using var subscription = stream.Subscribe(new WorkEventFilter(WorkerId: worker.Id, EventType: "worker.waiting"));
         await using var reader = subscription.Read().GetAsyncEnumerator();
 
-        Assert.True(worker.Start(worker.Revision, advancesRevision: false, out _, CancellationToken.None).IsAccepted);
+        Assert.True(worker.Start(worker.Revision, advancesRevision: false, out var execution, CancellationToken.None).IsAccepted);
         worker.RecordLog(CreateLogEntry(worker, Microsoft.Extensions.Logging.LogLevel.Information, "info"));
         worker.RecordLog(CreateLogEntry(worker, Microsoft.Extensions.Logging.LogLevel.Error, "error"));
         worker.RecordLog(CreateLogEntry(worker, Microsoft.Extensions.Logging.LogLevel.Critical, "critical"));
         worker.CompleteRecurringIteration(WorkExecutionResult.Success(), continueRecurrence: true);
 
-        Assert.True(worker.TryBeginNextRecurringIteration());
+        Assert.True(worker.TryBeginNextRecurringIteration(execution));
         worker.RecordLog(CreateLogEntry(worker, Microsoft.Extensions.Logging.LogLevel.Warning, "warning"));
         worker.CompleteRecurringIteration(WorkExecutionResult.Success(), continueRecurrence: true);
 

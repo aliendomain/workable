@@ -4,7 +4,7 @@ using Microsoft.Extensions.Logging;
 namespace Workable;
 
 /// <summary>
-/// Controls whether queue acceptance starts work automatically and how long acceptance waits before returning.
+/// Controls automatic start and in-memory queue waits. Durable enqueue returns at acceptance.
 /// </summary>
 public sealed record WorkStartConfiguration
 {

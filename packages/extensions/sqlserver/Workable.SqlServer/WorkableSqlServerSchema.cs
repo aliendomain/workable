@@ -6,7 +6,7 @@ namespace Workable.SqlServer;
 public static class WorkableSqlServerSchema
 {
     private const int SchemaVersion = 6;
-    private const int WorkflowSchemaVersion = 4;
+    private const int WorkflowSchemaVersion = 5;
     private const int ExecutionDiagnosticsSchemaVersion = 7;
     private const int SchedulingSchemaVersion = 3;
     private const string QueueDurabilityComponent = "QueueDurability";
@@ -123,6 +123,7 @@ BEGIN
     CREATE TABLE {workflowRunsTable}
     (
         RunId uniqueidentifier NOT NULL CONSTRAINT PK_WorkableWorkflowRuns PRIMARY KEY,
+        RunRevision bigint NOT NULL CONSTRAINT DF_WorkableWorkflowRuns_RunRevision DEFAULT (1),
         PersistenceScope nvarchar(450) NOT NULL,
         WorkSystemName nvarchar(256) NULL,
         DefinitionId uniqueidentifier NOT NULL,
@@ -420,6 +421,7 @@ BEGIN
             CONSTRAINT DF_WorkableWorkflowRuns_ChildReceiptsJson DEFAULT (N'[]');
 END
 """,
+            CreateWorkflowRevisionBatch(schema, escapedSchemaName),
             $"""
 IF OBJECT_ID(N'{escapedSchemaName}.WorkflowRuns', N'U') IS NOT NULL
    AND COL_LENGTH(N'{escapedSchemaName}.WorkflowRuns', N'WorkSystemId') IS NOT NULL
@@ -1122,6 +1124,16 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
     private static int InstalledVersion(IReadOnlyDictionary<string, int> installedVersions, string component)
         => installedVersions.TryGetValue(component, out var version) ? version : 0;
 
+    private static string CreateWorkflowRevisionBatch(string schema, string escapedSchemaName)
+        => $"""
+IF OBJECT_ID(N'{escapedSchemaName}.WorkflowRuns', N'U') IS NOT NULL
+   AND COL_LENGTH(N'{escapedSchemaName}.WorkflowRuns', N'RunRevision') IS NULL
+BEGIN
+    ALTER TABLE {schema}.[WorkflowRuns]
+        ADD RunRevision bigint NOT NULL CONSTRAINT DF_WorkableWorkflowRuns_RunRevision DEFAULT (1);
+END
+""";
+
     private static IReadOnlyList<SchemaMigration> CreateMigrationPlan(
         IReadOnlyDictionary<string, int> installedVersions,
         string schemaName,
@@ -1130,6 +1142,7 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
         var schema = QuoteIdentifier(schemaName);
         var availableMigrations = new[]
         {
+            new SchemaMigration(WorkflowPersistenceComponent, 4, 5, [CreateWorkflowRevisionBatch(schema, escapedSchemaName)]),
             new SchemaMigration(QueueDurabilityComponent, 5, 6, CreateApprovalRetentionBatches(schema, escapedSchemaName)),
             new SchemaMigration(QueueDurabilityComponent, 4, 5, [CreateWorkerLifecycleBatch(schema, escapedSchemaName)]),
             new SchemaMigration(
@@ -1508,6 +1521,7 @@ WHERE schemas.name = @SchemaName
             "StepsJson",
             "MessagesJson",
             "ChildReceiptsJson",
+            "RunRevision",
             "PendingControlAction",
             "PendingControlRequestContextJson",
             "CreatedAt",

@@ -8,7 +8,7 @@ using Microsoft.Data.SqlClient;
 
 namespace Workable.SqlServer;
 
-internal sealed partial class WorkableSqlServerQueueDurabilityStore : IWorkPersistenceStore, IWorkLifecycleStore
+internal sealed partial class WorkableSqlServerQueueDurabilityStore : IWorkflowReceiptAppender, IWorkLifecycleStore, IUnusedWorkReservationStore, IWorkflowClaimStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -115,19 +115,8 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore : IWorkPersi
                 }
             });
 
-    public async IAsyncEnumerable<WorkflowRunPersistenceRecord> ListWorkflowRuns(
-        WorkflowPersistenceReadRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        var runs = await ExecuteWithStoreUnavailableHandling(
-            "reading durable workflow runs",
-            async () =>
-            {
-                await using var connection = new SqlConnection(options.ConnectionString);
-                await connection.OpenAsync(cancellationToken);
-                await using var command = connection.CreateCommand();
-                command.CommandText = $"""
-SELECT WorkSystemName,
+    private const string WorkflowColumns = """
+WorkSystemName,
        RunId,
        DefinitionId,
        DefinitionRevision,
@@ -143,36 +132,72 @@ SELECT WorkSystemName,
        CreatedAt,
        StartedAt,
        CompletedAt,
-       MessagesJson
-FROM {this.workflowRunsTable}
+       MessagesJson,
+       RunRevision
+""";
+
+    private static WorkflowRunPersistenceRecord ReadRunRecord(DbDataReader reader)
+        => new(
+            reader.IsDBNull(0) ? null : reader.GetString(0),
+            new WorkflowRunId(reader.GetGuid(1)),
+            new WorkflowDefinitionVersion(
+                new WorkflowDefinitionId(reader.GetGuid(2)),
+                reader.GetInt64(3)),
+            reader.GetString(4),
+            Deserialize<WorkInput>(reader, 7),
+            DeserializeRequestContext(reader, 6),
+            Enum.Parse<WorkflowRunStatus>(reader.GetString(8), ignoreCase: false),
+            Deserialize<WorkflowStepPersistenceRecord[]>(reader, 9) ?? [],
+            reader.GetFieldValue<DateTimeOffset>(13),
+            reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14),
+            reader.IsDBNull(15) ? null : reader.GetFieldValue<DateTimeOffset>(15),
+            Deserialize<WorkMessage[]>(reader, 16) ?? [],
+            Deserialize<WorkflowChildReceipt[]>(reader, 10) ?? [],
+            reader.GetString(5),
+            reader.IsDBNull(11) ? null : reader.GetString(11),
+            DeserializeOptionalRequestContext(reader, 12))
+        {
+            RunRevision = reader.GetInt64(17),
+        };
+
+    public async IAsyncEnumerable<WorkflowRunPersistenceRecord> ListWorkflowRuns(
+        WorkflowPersistenceReadRequest request,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var runs = await ExecuteWithStoreUnavailableHandling(
+            "reading durable workflow runs",
+            async () =>
+            {
+                await using var owned = request.Transaction is null ? new SqlConnection(options.ConnectionString) : null;
+                if (owned is not null)
+                {
+                    await owned.OpenAsync(cancellationToken);
+                }
+
+                var (connection, transaction) = owned is null
+                    ? GetSqlServerTransaction(request.Transaction!)
+                    : ((DbConnection)owned, (DbTransaction?)null);
+                await using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = $"""
+SELECT {WorkflowColumns}
+FROM {this.workflowRunsTable}{(transaction is not null && request.RunId.HasValue ? " WITH (UPDLOCK)" : "")}
 WHERE PersistenceScope = @PersistenceScope
+{(request.RunId.HasValue ? "  AND RunId = @RunId" : "")}
 ORDER BY CreatedAt, RunId;
 """;
                 Add(command, "@PersistenceScope", request.PersistenceScope);
+
+                if (request.RunId is { } id)
+                {
+                    Add(command, "@RunId", id.Value);
+                }
 
                 var runs = new List<WorkflowRunPersistenceRecord>();
                 await using var reader = await command.WithDmlOptions().ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken))
                 {
-                    runs.Add(new WorkflowRunPersistenceRecord(
-                        reader.IsDBNull(0) ? null : reader.GetString(0),
-                        new WorkflowRunId(reader.GetGuid(1)),
-                        new WorkflowDefinitionVersion(
-                            new WorkflowDefinitionId(reader.GetGuid(2)),
-                            reader.GetInt64(3)),
-                        reader.GetString(4),
-                        Deserialize<WorkInput>(reader, 7),
-                        DeserializeRequestContext(reader, 6),
-                        Enum.Parse<WorkflowRunStatus>(reader.GetString(8), ignoreCase: false),
-                        Deserialize<WorkflowStepPersistenceRecord[]>(reader, 9) ?? [],
-                        reader.GetFieldValue<DateTimeOffset>(13),
-                        reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14),
-                        reader.IsDBNull(15) ? null : reader.GetFieldValue<DateTimeOffset>(15),
-                        Deserialize<WorkMessage[]>(reader, 16) ?? [],
-                        Deserialize<WorkflowChildReceipt[]>(reader, 10) ?? [],
-                        reader.GetString(5),
-                        reader.IsDBNull(11) ? null : reader.GetString(11),
-                        DeserializeOptionalRequestContext(reader, 12)));
+                    runs.Add(ReadRunRecord(reader));
                 }
 
                 return runs;
@@ -191,6 +216,36 @@ ORDER BY CreatedAt, RunId;
             "persisting a workflow run",
             (connection, transaction, token) => this.UpsertWorkflowRunCore(run, connection, transaction, token),
             cancellationToken);
+
+    public Task StageWorkflowChildReceipt(WorkflowRunPersistenceRecord run,
+        IWorkflowPersistenceTransaction transaction, CancellationToken cancellationToken)
+        => this.UpsertWorkflowRun(run, transaction, cancellationToken);
+
+    public Task AppendReceipt(WorkflowRunPersistenceRecord parent, WorkflowChildReceipt receipt,
+        IWorkflowPersistenceTransaction transaction, CancellationToken token)
+    {
+        var (connection, sqlTransaction) = GetSqlServerTransaction(transaction);
+        return ExecuteWithStoreUnavailableHandling("appending a workflow receipt", async () =>
+        {
+            await using var command = connection.CreateCommand();
+            command.Transaction = sqlTransaction;
+            // The scoped read holds the parent update lock until the caller commits.
+            // Send only the new child, keeping the revision check on the write.
+            command.CommandText = $"""
+                UPDATE {this.workflowRunsTable}
+                SET ChildReceiptsJson = JSON_MODIFY(ChildReceiptsJson, 'append $', JSON_QUERY(@ReceiptJson)),
+                    RunRevision = RunRevision + 1
+                WHERE RunId = @RunId AND PersistenceScope = @Scope AND RunRevision = @Revision;
+                SELECT @@ROWCOUNT;
+                """;
+            Add(command, "@RunId", parent.RunId.Value);
+            Add(command, "@Scope", parent.PersistenceScope);
+            Add(command, "@Revision", parent.RunRevision);
+            Add(command, "@ReceiptJson", Serialize(receipt));
+            if (await command.WithDmlOptions().ExecuteScalarAsync(token) is not 1)
+                throw new WorkflowPersistenceConflictException(parent.RunId);
+        });
+    }
 
     public async Task UpsertWorkflowRun(
         WorkflowRunPersistenceRecord run,
@@ -512,7 +567,8 @@ DECLARE @Claimed TABLE
 (
     WorkerId uniqueidentifier NOT NULL PRIMARY KEY,
     DefinitionName nvarchar(450) NOT NULL,
-    CreatedAt datetimeoffset NOT NULL
+    CreatedAt datetimeoffset NOT NULL,
+    IsFirstClaim bit NOT NULL
 );
 
 DECLARE @LockResult int;
@@ -563,7 +619,8 @@ IF @RequiresClaimLock = 0
 	    UPDATE queue
 	    SET LeaseId = @LeaseId,
 	        LeaseExpiresAt = @LeaseExpiresAt
-	    OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt
+	    OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt,
+	           CASE WHEN deleted.LeaseId IS NULL THEN 1 ELSE 0 END
 	    INTO @Claimed
 	    FROM @Ready ready
 	    INNER LOOP JOIN {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
@@ -592,10 +649,19 @@ IF @RequiresClaimLock = 0
 	;WITH candidates AS
 	    (
 	        SELECT queue.*,
-            CASE WHEN JSON_VALUE(saved.RecoveryJson, '$.state') IN
-                (N'Paused', N'Pausing', N'Suspended', N'Canceled', N'Completed') THEN 1 ELSE 0 END AS OwnershipOnly
+            CASE
+                WHEN JSON_VALUE(saved.RecoveryJson, '$.state') IN
+                    (N'Paused', N'Pausing', N'Suspended', N'Canceled', N'Completed') THEN 1
+                -- An unstarted manual worker needs an owner for control, but reserves
+                -- its slot only on Start. Running, retrying and recurring claims still compete.
+                WHEN COALESCE(JSON_VALUE(saved.RecoveryJson, '$.state'), N'Queued') = N'Queued'
+                    AND COALESCE(JSON_VALUE(saved.RecoveryJson, '$.configuration.start.policy'),
+                                 JSON_VALUE(payload.ConfigurationJson, '$.start.policy')) = N'DoNotStart' THEN 1
+                ELSE 0 END AS OwnershipOnly
 	        FROM {this.queueTable} queue WITH (UPDLOCK, READPAST, ROWLOCK)
             LEFT JOIN {this.Schema}.WorkRecovery saved ON saved.WorkerId = queue.WorkerId
+            LEFT LOOP JOIN {this.entriesTable} payload WITH (FORCESEEK, INDEX(PK_WorkableWorkEntries))
+                ON payload.WorkerId = queue.WorkerId AND queue.HasPersistentConcurrency = 1
 	        WHERE queue.WorkSystemName = @WorkSystemName
 	          AND queue.Disposition = N'Ready'
 	          AND (queue.LeaseExpiresAt IS NULL OR queue.LeaseExpiresAt <= @Now)
@@ -665,7 +731,8 @@ ready AS
 	        WHEN ready.HasPersistentConcurrency = 1 THEN N'Executing'
 	        ELSE ConcurrencyBucket
 	    END
-	OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt
+	OUTPUT inserted.WorkerId, inserted.DefinitionName, inserted.CreatedAt,
+	       CASE WHEN deleted.LeaseId IS NULL THEN 1 ELSE 0 END
 	INTO @Claimed
 	FROM {this.queueTable} queue
 	INNER JOIN ready
@@ -717,7 +784,8 @@ END;
 	       entries.WorkflowProvenanceJson,
 	       claimed.CreatedAt,
            recovery.RecoveryJson,
-           @Drained AS ReadyQueueDrained
+           @Drained AS ReadyQueueDrained,
+           claimed.IsFirstClaim
     FROM @Claimed claimed
     LEFT JOIN @Recovered recovery ON recovery.WorkerId = claimed.WorkerId
     -- Seek only this batch. A scan can take shared locks on unrelated rows
@@ -757,6 +825,7 @@ END;
                             WorkflowProvenance = Deserialize<WorkflowProvenance>(reader, 6),
                             Recovery = Deserialize<WorkRecovery>(reader, 8) ?? new WorkRecovery(),
                             ReadyQueueDrained = reader.GetBoolean(9),
+                            IsFirstClaim = reader.GetBoolean(10),
                         });
                     }
 
@@ -920,7 +989,9 @@ DECLARE @RenewedLeases TABLE
 	FROM {this.queueTable} queue
 	INNER JOIN @SubmittedLeases leases
 	    ON leases.WorkerId = queue.WorkerId
-	   AND leases.LeaseId = queue.LeaseId;
+	   AND leases.LeaseId = queue.LeaseId
+	   -- Capacity is available to peers at expiry, even before the next claim.
+	   AND queue.LeaseExpiresAt > SYSDATETIMEOFFSET();
 
 SELECT submitted.WorkerId, submitted.LeaseId
 FROM @SubmittedLeases submitted
@@ -1011,7 +1082,8 @@ DECLARE @RetainedWorkers TABLE
 	    FROM {this.queueTable} queue
 	    INNER JOIN @FailedWorkers workers
 	        ON workers.WorkerId = queue.WorkerId
-	       AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
+	       AND (workers.LeaseId IS NULL OR
+	            (workers.LeaseId = queue.LeaseId AND queue.LeaseExpiresAt > SYSDATETIMEOFFSET()));
 
 	    UPDATE entries
 	    SET FailedAt = workers.FailedAt,
@@ -1110,7 +1182,8 @@ WITH
 	    FROM @CleanupWorkers workers
 	    INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	        ON workers.WorkerId = queue.WorkerId
-	       AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
+	       AND (workers.LeaseId IS NULL OR
+	            (workers.LeaseId = queue.LeaseId AND queue.LeaseExpiresAt > SYSDATETIMEOFFSET()));
 
 	    DELETE recovery
 	    FROM {this.Schema}.WorkRecovery recovery
@@ -1199,7 +1272,8 @@ WITH
 	FROM @CleanupWorkers workers
 	INNER LOOP JOIN {this.queueTable} queue WITH (ROWLOCK, INDEX(PK_WorkableWorkQueueEntries))
 	    ON workers.WorkerId = queue.WorkerId
-	   AND (workers.LeaseId IS NULL OR workers.LeaseId = queue.LeaseId);
+	   AND (workers.LeaseId IS NULL OR
+	        (workers.LeaseId = queue.LeaseId AND queue.LeaseExpiresAt > SYSDATETIMEOFFSET()));
 
 	DELETE recovery
 	FROM {this.Schema}.WorkRecovery recovery
@@ -1236,6 +1310,26 @@ WITH
         await using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = $"""
+IF EXISTS
+(
+    SELECT 1
+    FROM OPENJSON(@ReceiptLeases)
+    WITH (WorkerId uniqueidentifier '$.workerId', LeaseId nvarchar(64) '$.leaseId') submitted
+    WHERE NOT EXISTS
+    (
+        -- A scan can lock unrelated siblings in the opposite order to their
+        -- queue cleanup. Fence only the submitted keys through the parent write.
+        SELECT 1 FROM {this.queueTable} queue WITH (UPDLOCK, HOLDLOCK, FORCESEEK, INDEX(PK_WorkableWorkQueueEntries))
+        WHERE queue.WorkerId = submitted.WorkerId
+          AND queue.LeaseId = submitted.LeaseId
+          AND queue.LeaseExpiresAt > SYSDATETIMEOFFSET()
+    )
+)
+BEGIN
+    SELECT 0;
+    RETURN;
+END;
+
 MERGE {this.workflowRunsTable} WITH (HOLDLOCK) AS target
 USING
 (
@@ -1260,8 +1354,9 @@ USING
         @CompletedAt AS CompletedAt
 ) AS source
 ON target.RunId = source.RunId
-WHEN MATCHED THEN
+WHEN MATCHED AND (@RunRevision IS NULL OR target.RunRevision = @RunRevision) THEN
     UPDATE SET
+        RunRevision = target.RunRevision + 1,
         PersistenceScope = source.PersistenceScope,
         WorkSystemName = source.WorkSystemName,
         DefinitionId = source.DefinitionId,
@@ -1279,7 +1374,7 @@ WHEN MATCHED THEN
         CreatedAt = source.CreatedAt,
         StartedAt = source.StartedAt,
         CompletedAt = source.CompletedAt
-WHEN NOT MATCHED THEN
+WHEN NOT MATCHED AND (@RunRevision IS NULL OR @RunRevision = 0) THEN
     INSERT
     (
         RunId,
@@ -1322,7 +1417,11 @@ WHEN NOT MATCHED THEN
         source.StartedAt,
         source.CompletedAt
     );
+SELECT @@ROWCOUNT;
 """;
+        Add(command, "@ReceiptLeases", Serialize(run.ReceiptLeases.Select(
+            static lease => new RenewalLeasePayload(lease.WorkerId.Value, lease.LeaseId))));
+        Add(command, "@RunRevision", run.RunRevision);
         Add(command, "@RunId", run.RunId.Value);
         Add(command, "@PersistenceScope", run.PersistenceScope);
         Add(command, "@WorkSystemName", run.WorkSystemName);
@@ -1341,7 +1440,10 @@ WHEN NOT MATCHED THEN
         Add(command, "@CreatedAt", run.CreatedAt);
         Add(command, "@StartedAt", run.StartedAt);
         Add(command, "@CompletedAt", run.CompletedAt);
-        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
+        if (await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken) is 0)
+        {
+            throw new WorkflowPersistenceConflictException(run.RunId);
+        }
     }
 
     private async Task DeleteWorkflowRunCore(
@@ -1354,10 +1456,15 @@ WHEN NOT MATCHED THEN
         command.Transaction = transaction;
         command.CommandText = $"""
 DELETE FROM {this.workflowRunsTable}
-WHERE RunId = @RunId;
+WHERE RunId = @RunId AND (@RunRevision IS NULL OR RunRevision = @RunRevision);
+SELECT @@ROWCOUNT;
 """;
         Add(command, "@RunId", request.RunId.Value);
-        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
+        Add(command, "@RunRevision", request.RunRevision);
+        if (await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken) is 0 && request.RunRevision.HasValue)
+        {
+            throw new WorkflowPersistenceConflictException(request.RunId);
+        }
     }
 
     private async Task Insert(

@@ -362,9 +362,11 @@ public sealed class WorkflowRunViewAdapter
             case DispatchEachWorkflowStepDefinition dispatchEach:
                 return CreateDispatchEachStepView(dispatchEach, run, snapshotsByName, receiptLookup, workersByStepName, childSampleSize);
             case ParallelWorkflowStepDefinition parallel:
-                return CreateParallelStepView(parallel, run, snapshotsByName, receiptLookup, workersByStepName, childSampleSize);
+                return CreateGroupStepView(parallel, parallel.Steps, run, snapshotsByName,
+                    workers, receiptLookup, workersByStepName, childSampleSize);
             case BranchWorkflowStepDefinition branch:
-                return CreateBranchStepView(branch, run, snapshotsByName, receiptLookup, workersByStepName, childSampleSize);
+                return CreateGroupStepView(branch, branch.Steps, run, snapshotsByName,
+                    workers, receiptLookup, workersByStepName, childSampleSize);
             case JoinWorkflowStepDefinition join:
                 return CreateJoinStepView(join, run, snapshotsByName, workers, receiptLookup, childSampleSize);
             default:
@@ -426,39 +428,44 @@ public sealed class WorkflowRunViewAdapter
             childSampleSize);
     }
 
-    private static WorkflowStepOperatorView CreateParallelStepView(
-        ParallelWorkflowStepDefinition parallel,
+    private static WorkflowStepOperatorView CreateGroupStepView(
+        WorkflowStepDefinition group,
+        IReadOnlyList<WorkflowStepDefinition> children,
         WorkflowRunSnapshot run,
         IReadOnlyDictionary<string, WorkflowStepRunSnapshot> snapshotsByName,
+        IReadOnlyDictionary<WorkerId, WorkerSnapshot?> workers,
         IReadOnlyDictionary<WorkerId, WorkflowChildReceipt> receiptLookup,
         IReadOnlyDictionary<string, WorkerSnapshot[]> workersByStepName,
         int childSampleSize)
     {
-        snapshotsByName.TryGetValue(parallel.Name, out var snapshot);
-        var childSteps = parallel.Steps
+        snapshotsByName.TryGetValue(group.Name, out var snapshot);
+        var childSteps = children
             .Select(child => CreateStepView(
                 child,
                 run,
                 snapshotsByName,
-                new Dictionary<WorkerId, WorkerSnapshot?>(),
+                workers,
                 receiptLookup,
                 workersByStepName,
                 childSampleSize))
             .ToArray();
-        var allWorkers = parallel.Steps
-            .SelectMany(GetWorkflowStepNames)
-            .SelectMany(stepName => workersByStepName.TryGetValue(stepName, out var matchedWorkers) ? matchedWorkers : [])
-            .ToArray();
-        var childIds = snapshot?.WorkerIds ?? allWorkers.Select(worker => worker.Id).ToArray();
-        var childStates = BuildChildStates(childIds, allWorkers.ToDictionary(worker => worker.Id, static worker => (WorkerSnapshot?)worker), receiptLookup);
+
+        // A group records its IDs only when its body completes. Until then the
+        // visible dispatches already identify its children, including purged ones.
+        var childIds = snapshot is { WorkerIds.Count: > 0 }
+            ? snapshot.WorkerIds
+            : childSteps.Where(child => child.Kind != WorkflowStepKind.Join)
+                .SelectMany(child => child.ChildWorkerIds)
+                .Select(id => new WorkerId(id))
+                .ToArray();
         return CreateOperatorStep(
-            parallel.Name,
-            parallel.Kind,
+            group.Name,
+            group.Kind,
             ResolveParallelStatus(snapshot, run.Status, childSteps),
             snapshot?.StartedAt,
             snapshot?.CompletedAt,
             childIds,
-            childStates,
+            BuildChildStates(childIds, workers, receiptLookup),
             childSteps,
             snapshot?.Messages ?? [],
             childSampleSize);
@@ -476,7 +483,7 @@ public sealed class WorkflowRunViewAdapter
         var candidateWorkerIds = GetOutstandingWorkerIdsBeforeJoin(run, join.Name);
         var workerIds = candidateWorkerIds
             .Where(workerId =>
-                !IsResolvedChild(workerId, workers, receiptLookup))
+                !run.SkippedChildren.Contains(workerId) && !IsResolvedChild(workerId, workers, receiptLookup))
             .Distinct()
             .ToArray();
         var childWorkers = BuildChildStates(workerIds, workers, receiptLookup);
@@ -489,44 +496,6 @@ public sealed class WorkflowRunViewAdapter
             workerIds,
             childWorkers,
             [],
-            snapshot?.Messages ?? [],
-            childSampleSize);
-    }
-
-    private static WorkflowStepOperatorView CreateBranchStepView(
-        BranchWorkflowStepDefinition branch,
-        WorkflowRunSnapshot run,
-        IReadOnlyDictionary<string, WorkflowStepRunSnapshot> snapshotsByName,
-        IReadOnlyDictionary<WorkerId, WorkflowChildReceipt> receiptLookup,
-        IReadOnlyDictionary<string, WorkerSnapshot[]> workersByStepName,
-        int childSampleSize)
-    {
-        snapshotsByName.TryGetValue(branch.Name, out var snapshot);
-        var childSteps = branch.Steps
-            .Select(child => CreateStepView(
-                child,
-                run,
-                snapshotsByName,
-                new Dictionary<WorkerId, WorkerSnapshot?>(),
-                receiptLookup,
-                workersByStepName,
-                childSampleSize))
-            .ToArray();
-        var allWorkers = branch.Steps
-            .SelectMany(GetWorkflowStepNames)
-            .SelectMany(stepName => workersByStepName.TryGetValue(stepName, out var matchedWorkers) ? matchedWorkers : [])
-            .ToArray();
-        var childIds = snapshot?.WorkerIds ?? allWorkers.Select(worker => worker.Id).ToArray();
-        var childStates = BuildChildStates(childIds, allWorkers.ToDictionary(worker => worker.Id, static worker => (WorkerSnapshot?)worker), receiptLookup);
-        return CreateOperatorStep(
-            branch.Name,
-            branch.Kind,
-            ResolveParallelStatus(snapshot, run.Status, childSteps),
-            snapshot?.StartedAt,
-            snapshot?.CompletedAt,
-            childIds,
-            childStates,
-            childSteps,
             snapshot?.Messages ?? [],
             childSampleSize);
     }
@@ -920,72 +889,51 @@ public sealed class WorkflowRunViewAdapter
             : WorkflowOperatorNodeStatus.Running;
     }
 
-    private static IReadOnlyList<WorkerId> GetOutstandingWorkerIds(WorkflowRunSnapshot snapshot)
+    private static IReadOnlyList<WorkerId> GetOutstandingWorkerIdsBeforeJoin(WorkflowRunSnapshot run, string joinStepName)
+    {
+        var join = run.Steps.FirstOrDefault(step => step.Name == joinStepName);
+        return join switch
+        {
+            { Status: WorkflowStepRunStatus.Completed } => [],
+            { WorkerIds.Count: > 0 } => join.WorkerIds,
+            _ => GetOutstandingWorkerIds(run, join),
+        };
+    }
+
+    private static IReadOnlyList<WorkerId> GetOutstandingWorkerIds(
+        WorkflowRunSnapshot snapshot,
+        WorkflowStepRunSnapshot? beforeJoin = null)
     {
         var receiptLookup = snapshot.ChildReceipts.ToDictionary(receipt => receipt.WorkerId);
         var outstanding = new List<WorkerId>();
+        var scope = beforeJoin?.BranchName;
+        var inScope = scope is null;
         foreach (var step in snapshot.Steps)
         {
-            switch (step.Kind)
+            if (step == beforeJoin)
             {
-                case WorkflowStepKind.DispatchWork:
-                case WorkflowStepKind.DispatchEach:
-                case WorkflowStepKind.Parallel:
-                case WorkflowStepKind.Branch:
-                    if (step.Status == WorkflowStepRunStatus.Completed)
-                    {
-                        outstanding.AddRange(step.WorkerIds.Where(workerId => !IsResolvedChild(workerId, receiptLookup)));
-                    }
-
-                    break;
-                case WorkflowStepKind.Join:
-                    if (step.Status == WorkflowStepRunStatus.Completed)
-                    {
-                        outstanding.Clear();
-                    }
-
-                    break;
-            }
-        }
-
-        return [.. outstanding.Distinct()];
-    }
-
-    private static IReadOnlyList<WorkerId> GetOutstandingWorkerIdsBeforeJoin(WorkflowRunSnapshot run, string joinStepName)
-    {
-        var receiptLookup = run.ChildReceipts.ToDictionary(receipt => receipt.WorkerId);
-        var outstanding = new List<WorkerId>();
-        foreach (var step in run.Steps)
-        {
-            if (string.Equals(step.Name, joinStepName, StringComparison.Ordinal))
-            {
-                if (step.WorkerIds.Count > 0)
-                {
-                    return step.WorkerIds;
-                }
-
-                return outstanding;
+                break;
             }
 
-            switch (step.Kind)
+            if (!inScope)
             {
-                case WorkflowStepKind.DispatchWork:
-                case WorkflowStepKind.DispatchEach:
-                case WorkflowStepKind.Parallel:
-                case WorkflowStepKind.Branch:
-                    if (step.Status == WorkflowStepRunStatus.Completed)
-                    {
-                        outstanding.AddRange(step.WorkerIds.Where(workerId => !IsResolvedChild(workerId, receiptLookup)));
-                    }
+                inScope = step.Name == scope;
+                continue;
+            }
 
-                    break;
-                case WorkflowStepKind.Join:
-                    if (step.Status == WorkflowStepRunStatus.Completed)
-                    {
-                        outstanding.Clear();
-                    }
+            if (step.Status != WorkflowStepRunStatus.Completed)
+            {
+                continue;
+            }
 
-                    break;
+            if (step.Kind != WorkflowStepKind.Join)
+            {
+                outstanding.AddRange(step.WorkerIds.Where(workerId =>
+                    !snapshot.SkippedChildren.Contains(workerId) && !IsResolvedChild(workerId, receiptLookup)));
+            }
+            else if (step.BranchName == scope)
+            {
+                outstanding.Clear();
             }
         }
 
@@ -994,23 +942,6 @@ public sealed class WorkflowRunViewAdapter
 
     private static string? GetWorkflowStepName(WorkerSnapshot worker)
         => worker.WorkflowProvenance?.StepName;
-
-    private static IEnumerable<string> GetWorkflowStepNames(WorkflowStepDefinition step)
-    {
-        yield return step.Name;
-
-        var childSteps = step switch
-        {
-            ParallelWorkflowStepDefinition parallel => parallel.Steps,
-            BranchWorkflowStepDefinition branch => branch.Steps,
-            _ => [],
-        };
-
-        foreach (var childName in childSteps.SelectMany(GetWorkflowStepNames))
-        {
-            yield return childName;
-        }
-    }
 
     private static bool TryGetStepWorkerIds(
         IReadOnlyList<WorkflowStepDefinition> steps,

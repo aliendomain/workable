@@ -15,7 +15,7 @@ Capacity is checked per configured scope, so unrelated work groups do not block 
 | `Scope` | `WorkConcurrencyScope.PerDefinition` | Capacity grouping. `PerDefinition` groups by work definition. `PerSubject` groups by `WorkSubjectId`. `PerConcurrencyKey` groups by `WorkConcurrencyKey`. |
 | `BlockingMode` | `WorkConcurrencyBlockingMode.WhileExecutingPausedOrFailed` | Decides which worker states hold capacity. The default counts running, pausing, interrupting, canceling, paused, and failed workers. |
 | `LimitReachedBehavior` | `WorkConcurrencyLimitReachedBehavior.Ignore` | Behavior when a queue request reaches capacity. `Ignore` rejects the queue request. `DeferStart` accepts the worker and leaves it queued until capacity is available. |
-| `OverrideBehavior` | `WorkConcurrencyOverrideBehavior.Flexible` | Behavior for manual start actions. `Flexible` allows a manual start to override capacity. `Strict` requires capacity even for manual start. |
+| `OverrideBehavior` | `WorkConcurrencyOverrideBehavior.Flexible` | Behavior for manual start actions. `Flexible` allows a manual start to override local capacity. SQL Server still requires an execution slot. `Strict` requires capacity even for manual start. |
 
 Concurrency is part of coordination configuration. `WorkCoordinationConfiguration.Storage` decides where all enabled coordination features run. `Local` coordinates inside one work system process. `Persistent` coordinates through the configured persistence integration.
 
@@ -118,8 +118,10 @@ var outcome = await system.Workers.Reconfigure(
         }));
 ```
 
+Changing a deferred worker to manual start removes it from automatic dispatch. Switching it back to automatic start makes a fresh capacity check. With `DeferStart`, it runs when a slot becomes available, including when the previous owner released the slot while the worker was manual.
+
 ## Related Interactions
 
 - [Recurrence And Concurrency](interactions.md#recurrence-and-concurrency): waiting recurring workers hold concurrency capacity.
 - [Start And Concurrency](interactions.md#start-and-concurrency): concurrency can delay start-policy queue waits.
-- [Durable Queue And Concurrency](interactions.md#durable-queue-and-concurrency): persistence-backed concurrency is enforced when durable rows are claimed.
+- [Durable Queue And Concurrency](interactions.md#durable-queue-and-concurrency): automatic work reserves capacity at claim and unstarted manual work at explicit start.

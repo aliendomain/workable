@@ -26,7 +26,7 @@ public enum WorkflowStepKind
     Branch,
 
     /// <summary>
-    /// A synchronization barrier that waits for prior parallel work to settle.
+    /// A synchronization barrier for outstanding work in the current branch or workflow.
     /// </summary>
     Join,
 }
@@ -54,6 +54,7 @@ public enum WorkflowCanceledChildBehavior
 {
     /// <summary>
     /// Treats the canceled child as skipped and allows the workflow to continue after the remaining children settle.
+    /// The dispatch shows the cancellation. Outstanding counts and join pages exclude the skipped child.
     /// </summary>
     Continue = 0,
 
@@ -128,7 +129,7 @@ public sealed record BranchWorkflowStepDefinition(
     : WorkflowStepDefinition(Name, WorkflowStepKind.Branch);
 
 /// <summary>
-/// Represents a synchronization barrier that waits for prior parallel branches to settle.
+/// Waits for outstanding child work in the current branch or, at the top level, across the workflow.
 /// </summary>
 /// <param name="Name">The stable workflow-local step name.</param>
 public sealed record JoinWorkflowStepDefinition(string Name)

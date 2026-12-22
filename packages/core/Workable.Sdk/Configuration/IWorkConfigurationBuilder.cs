@@ -207,13 +207,13 @@ public interface IWorkConfigurationBuilder
     IWorkConfigurationBuilder DoNotStart();
 
     /// <summary>
-    /// Sets the start policy so queue requests return after the worker has started.
+    /// Wait for start on in-memory enqueue. Durable enqueue returns at acceptance.
     /// </summary>
     /// <returns>The same builder so additional configuration can be chained.</returns>
     IWorkConfigurationBuilder ReturnAfterStarted();
 
     /// <summary>
-    /// Sets the start policy so queue requests wait for worker completion before returning.
+    /// Wait for completion on in-memory enqueue. Durable enqueue returns at acceptance.
     /// </summary>
     /// <returns>The same builder so additional configuration can be chained.</returns>
     IWorkConfigurationBuilder ReturnAfterCompleted();

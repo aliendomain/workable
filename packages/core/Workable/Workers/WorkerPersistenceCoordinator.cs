@@ -3,6 +3,17 @@ using Microsoft.Extensions.Logging;
 
 namespace Workable;
 
+internal enum WorkflowClaimStatus { Compatible, AlreadyCompleted, ParentCanceled, Incompatible }
+
+internal delegate ValueTask<WorkflowClaimStatus> InspectWorkflowClaim(
+    WorkflowProvenance child, WorkerId id, string workName, bool firstClaim, CancellationToken token,
+    WorkflowRunPersistenceRecord? observed);
+
+internal sealed record WorkflowReceiptPlan(Func<Task> Stage, Func<Task<WorkExecutionResult?>> ReadCommitted);
+
+internal delegate WorkflowReceiptPlan PrepareWorkflowReceipt(
+    WorkerRecord worker, IWorkflowChildCompletionTransaction transaction, CancellationToken cancellationToken);
+
 internal interface IWorkerPersistenceCoordinator
 {
     Task InitializeAndDrain(IReadOnlyList<WorkDefinition> definitions, CancellationToken cancellationToken);
@@ -40,16 +51,20 @@ internal interface IWorkerPersistenceCoordinator
 internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinator
 {
     private readonly IWorkLifecycleStore? lifecycle;
+    private readonly WorkApprovalHistoryOptions approvalHistory;
+    private readonly string? systemName;
+    private readonly ILogger? logger;
     private readonly Func<CancellationToken> getSystemExecutionToken;
     private readonly Lock sync = new();
+    private bool claimsClosed;
     private readonly WorkSystemCatalog catalog;
-    private readonly ConcurrentDictionary<WorkerId, WorkerRecord> workers;
     private readonly WorkSystemIdempotencyDiagnosticsTracker idempotencyDiagnostics;
     private readonly WorkIdempotencyCoordinator idempotency;
     private readonly WorkConcurrencyCoordinator concurrency;
     private readonly WorkQueueDurabilityCoordinator durability;
     private readonly WorkQueueAcceptanceCoordinator queueAcceptance;
     private readonly Action<WorkerRecord> acceptWorkerIntoMemory;
+    private readonly Action<WorkerRecord> forgetAfterLeaseLoss;
     private readonly Func<WorkerId, WorkerRecord?> getTrackedWorker;
     private readonly Func<WorkerPersistenceMaterializedWorker, CancellationToken, Task> persistedWorkerMaterialized;
 
@@ -68,18 +83,22 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
         Func<WorkerId, WorkerRecord?> getTrackedWorker,
         Func<WorkerPersistenceMaterializedWorker, CancellationToken, Task> persistedWorkerMaterialized,
         Action<WorkerRecord, WorkInterruptionReason> interruptWorker,
+        Action<WorkerRecord> forgetAfterLeaseLoss,
         ILogger? logger,
         WorkQueueDurabilityRuntimeOptions durabilityOptions)
     {
         ArgumentNullException.ThrowIfNull(durabilityOptions);
 
         this.lifecycle = persistenceStore as IWorkLifecycleStore;
+        this.approvalHistory = durabilityOptions.ApprovalHistory;
+        this.systemName = workSystemName;
+        this.logger = logger;
         this.getSystemExecutionToken = getSystemExecutionToken;
         this.catalog = catalog;
-        this.workers = workers;
         this.idempotencyDiagnostics = idempotencyDiagnostics;
         this.concurrency = concurrency;
         this.acceptWorkerIntoMemory = acceptWorkerIntoMemory;
+        this.forgetAfterLeaseLoss = forgetAfterLeaseLoss;
         this.getTrackedWorker = getTrackedWorker;
         this.persistedWorkerMaterialized = persistedWorkerMaterialized;
         this.idempotency = new WorkIdempotencyCoordinator(index, workers, idempotencyDiagnostics);
@@ -90,7 +109,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             idempotencyDiagnostics,
             isAcceptingWork,
             getSystemExecutionToken,
-            this.AcceptPersistedQueueEntry,
+            this.AcceptPersistedQueueEntries,
             workerId =>
             {
                 if (getTrackedWorker(workerId) is { } worker)
@@ -109,7 +128,23 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
     }
 
     public Task InitializeAndDrain(IReadOnlyList<WorkDefinition> definitions, CancellationToken cancellationToken)
-        => this.durability.InitializeAndDrain(definitions, cancellationToken);
+    {
+        lock (this.sync)
+        {
+            // Stop discarded the workers. Renewing their old leases after a quick
+            // restart would keep them unclaimable even on this same instance.
+            if (this.claimsClosed) this.durability.ForgetClaims();
+            this.claimsClosed = false;
+        }
+        return this.durability.InitializeAndDrain(definitions, cancellationToken);
+    }
+
+    // Serialize the shutdown boundary with publication of both ready and retained
+    // claims. Never wait for a provider read while stopping the dispatcher.
+    internal void CloseClaims()
+    {
+        lock (this.sync) this.claimsClosed = true;
+    }
 
     public void StartBackgroundTasks()
         => this.durability.StartBackgroundTasks();
@@ -211,17 +246,69 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             acceptance.ShouldDrainQueuedWorkers);
     }
 
-    private async Task<WorkerPersistenceMaterializedWorker?> MaterializePersistedQueueEntry(
-        WorkQueueDurabilityEntry entry,
-        CancellationToken cancellationToken)
+    internal PrepareWorkflowReceipt? PrepareReceipt { get; set; }
+
+    internal InspectWorkflowClaim? InspectClaim { get; set; }
+
+    private async ValueTask<WorkflowClaimStatus?> InspectRecovery(WorkflowProvenance? child, WorkQueueDurabilityLease lease,
+        string name, CancellationToken token, WorkQueueDurabilityEntry? ready = null,
+        IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>? observed = null)
     {
-        if (this.workers.ContainsKey(entry.Lease.WorkerId))
+        if (child is null || this.InspectClaim is not { } inspect) return WorkflowClaimStatus.Compatible;
+        var observation = observed?.GetValueOrDefault(lease.WorkerId);
+        if (observed is not null && observation is not { IsCurrent: true })
+        {
+            await this.ReleaseUnusedReservation(ready, token);
+            return null;
+        }
+        WorkflowClaimStatus status;
+        try
+        {
+            status = await inspect(child, lease.WorkerId, name, ready?.IsFirstClaim == true, token, observation?.Run);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+        {
+            this.logger?.LogWarning(error, "Could not read workflow for claimed worker {WorkerId}", lease.WorkerId.Value);
+            await this.ReleaseUnusedReservation(ready, token);
+            return null;
+        }
+        if (status is WorkflowClaimStatus.Compatible or WorkflowClaimStatus.ParentCanceled) return status;
+        if (status == WorkflowClaimStatus.AlreadyCompleted)
+        {
+            // The previous owner disappeared before queue cleanup. Only the matching
+            // child is settled. The new lease authorizes cleanup without execution.
+            lock (this.sync)
+            {
+                token.ThrowIfCancellationRequested();
+                if (this.claimsClosed) return null;
+                this.durability.TrackLease(lease.WorkerId, lease);
+                this.durability.DeleteFinal(lease.WorkerId);
+            }
+        }
+        else
+        {
+            this.logger?.LogError(
+                "Cannot recover worker {WorkerId} ({DefinitionName}) because workflow {Workflow} run {RunId} is incompatible with this host.",
+                lease.WorkerId.Value, name, child.DefinitionName, child.RunId.Value);
+            await this.ReleaseUnusedReservation(ready, token);
+        }
+        return null;
+    }
+
+    private async Task<WorkerPersistenceMaterializedWorker?> MaterializePersistedQueueEntry(
+        WorkQueueDurabilityEntry entry, CancellationToken cancellationToken,
+        IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>? observed, WorkflowExecutionChecks? checks)
+    {
+        var previous = this.getTrackedWorker(entry.Lease.WorkerId);
+        if (previous is { CanReclaimAfterLeaseLoss: false } ||
+            await this.InspectRecovery(entry.WorkflowProvenance, entry.Lease, entry.DefinitionName, cancellationToken, entry, observed) is not { } status)
         {
             return null;
         }
 
         if (!this.catalog.TryGetWork(entry.DefinitionName, out var registeredWork))
         {
+            await this.ReleaseUnusedReservation(entry, cancellationToken);
             return null;
         }
 
@@ -239,17 +326,12 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             updatedAt: entry.CreatedAt,
             workflowProvenance: entry.WorkflowProvenance);
 
-        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, entry.Recovery, this.getSystemExecutionToken());
+        if (!await this.TryRecoverClaim(record, entry.Lease, status, cancellationToken, entry, checks)) return null;
         bool shouldScheduleStart;
         bool shouldDrainQueuedWorkers;
         lock (this.sync)
         {
-            if (this.workers.ContainsKey(entry.Lease.WorkerId))
-            {
-                return null;
-            }
-
-            this.acceptWorkerIntoMemory(record);
+            if (!this.AcceptClaim(record, previous, entry.Lease, cancellationToken, retained: false)) return null;
 
             shouldScheduleStart = record.State == WorkerState.Queued && record.ShouldStartAutomatically();
             shouldDrainQueuedWorkers = record.Configuration.Coordination.IsConcurrencyEnabled && shouldScheduleStart;
@@ -260,12 +342,181 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             }
         }
 
-        this.durability.TrackLease(record.Id, entry.Lease);
-
         return new WorkerPersistenceMaterializedWorker(
             record,
             shouldScheduleStart,
             shouldDrainQueuedWorkers);
+    }
+
+    private async Task<bool> TryRecoverClaim(WorkerRecord record, WorkQueueDurabilityLease lease, WorkflowClaimStatus status,
+        CancellationToken token, WorkQueueDurabilityEntry? ready = null, WorkflowExecutionChecks? checks = null)
+    {
+        try
+        {
+            await record.Recover(this.lifecycle, lease, token, ready?.Recovery, this.getSystemExecutionToken(),
+                status == WorkflowClaimStatus.ParentCanceled ? this.approvalHistory : null);
+            if (record.WorkflowProvenance is { } child && this.InspectClaim is { } inspect)
+            {
+                record.CheckWorkflowExecution = ct => this.CheckExecution(record, child, inspect, lease, checks, ct);
+            }
+            return true;
+        }
+        catch (Exception error) when (status == WorkflowClaimStatus.ParentCanceled &&
+            !token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+        {
+            // Never expose a partial withdrawal. A new claim will read the
+            // committed decision or retry it alongside the original request.
+            this.logger?.LogWarning(error, "Could not settle canceled workflow child {WorkerId}", record.Id);
+            await this.ReleaseUnusedReservation(ready, token);
+            return false;
+        }
+        catch (WorkerRecoveryIncompatibleException error)
+        {
+            // Do not track or renew this lease. Preserve the checkpoint and disposition
+            // so a compatible registration can recover the row after normal expiry.
+            this.logger?.LogError(error,
+                "Cannot recover worker {WorkerId} ({DefinitionName}) on this host. Leaving the row for a compatible host. {Reason}",
+                record.Id.Value, record.Work.Definition.Name, error.Message);
+            await this.ReleaseUnusedReservation(ready, token);
+            return false;
+        }
+    }
+
+    private async Task CheckExecution(WorkerRecord worker, WorkflowProvenance child, InspectWorkflowClaim inspect,
+        WorkQueueDurabilityLease lease, WorkflowExecutionChecks? checks, CancellationToken token)
+    {
+        try
+        {
+            WorkflowClaimObservation? current = null;
+            if (this.lifecycle is IWorkflowClaimStore store)
+            {
+                var claim = new WorkflowChildClaim(child.RunId, lease);
+                current = checks is null
+                    ? (await store.ReadWorkflowClaims(this.systemName!, [claim], token)).GetValueOrDefault(worker.Id)
+                    : await checks.Read(claim, token);
+            }
+
+            var status = current is null && this.lifecycle is IWorkflowClaimStore
+                ? WorkflowClaimStatus.Incompatible
+                : await inspect(child, worker.Id, worker.Work.Definition.Name, false, token, current?.Run);
+            if (status is WorkflowClaimStatus.Compatible or WorkflowClaimStatus.ParentCanceled &&
+                current is not { IsCurrent: false })
+            {
+                if (current is null && this.lifecycle is not null) await this.lifecycle.Load(lease, token);
+                if (status == WorkflowClaimStatus.ParentCanceled)
+                    throw new WorkflowPersistenceConflictException(child.RunId) { CanceledChild = worker.Id };
+                return;
+            }
+        }
+        catch (WorkQueueDurabilityLeaseLostException) { throw; }
+        catch (WorkflowPersistenceConflictException conflict) when (conflict.CanceledChild == worker.Id) { throw; }
+        catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+        {
+            this.logger?.LogWarning(error, "Could not confirm workflow execution for {WorkerId}", worker.Id.Value);
+        }
+
+        // Retire the local claim without recording an executor failure or deleting the row.
+        if (worker.Configuration.Coordination.IsPersistentConcurrencyEnabled)
+            await this.ReturnReservation(lease, token);
+        throw new WorkQueueDurabilityLeaseLostException(lease);
+    }
+
+    private Task ReleaseUnusedReservation(WorkQueueDurabilityEntry? ready, CancellationToken token)
+        => ready?.Configuration.Coordination.IsPersistentConcurrencyEnabled == true
+            ? this.ReturnReservation(ready.Lease, token)
+            : Task.CompletedTask;
+
+    private async Task ReturnReservation(WorkQueueDurabilityLease lease, CancellationToken token)
+    {
+        if (this.lifecycle is not IUnusedWorkReservationStore reservations) return;
+
+        try
+        {
+            await reservations.ReleaseUnusedReservation(lease, token);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+        {
+            // The original lease still bounds the reservation. Finish the rest of this claim batch.
+            this.logger?.LogWarning(error,
+                "Could not release unused capacity for worker {WorkerId}. The reservation expires with the lease.",
+                lease.WorkerId.Value);
+        }
+    }
+
+    // The same host may win a fresh lease. Keep the interrupted record visible
+    // until recovery succeeds, then replace only the exact record we observed.
+    private bool AcceptClaim(WorkerRecord record, WorkerRecord? previous, WorkQueueDurabilityLease lease,
+        CancellationToken token, bool retained)
+    {
+        // A reader from a previous lifetime can return even after restart.
+        token.ThrowIfCancellationRequested();
+        if (this.claimsClosed) return false;
+        if (!ReferenceEquals(this.getTrackedWorker(record.Id), previous)) return false;
+        if (previous is not null)
+        {
+            record.AdvancePast(previous);
+            this.forgetAfterLeaseLoss(previous);
+        }
+        this.durability.TrackLease(record.Id, lease);
+        if (record.State == WorkerState.Failed)
+        {
+            // A stopped recurrence can leave a ready row between the lifecycle
+            // commit and cleanup. Register retention before Start can reserve a slot.
+            if (retained) this.durability.TrackRetainedFailure(record.Id);
+            else this.SynchronizeWorkerState(record);
+        }
+        this.acceptWorkerIntoMemory(record);
+        return true;
+    }
+
+    internal async Task CheckWorkflowCancellations(InspectWorkflowClaim inspect,
+        Func<WorkerRecord, CancellationToken, Task> cancel, CancellationToken token)
+    {
+        foreach (var batch in this.LeasedChildren().Chunk(256))
+        {
+            IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>? observations = null;
+            if (this.lifecycle is IWorkflowClaimStore store && this.systemName is not null)
+            {
+                try
+                {
+                    observations = await store.ReadWorkflowClaims(this.systemName,
+                        [.. batch.Select(w => new WorkflowChildClaim(w.WorkflowProvenance!.RunId, w.LifecycleLease!))], token);
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+                {
+                    this.logger?.LogWarning(error, "Unable to check workflow cancellations for {System}", this.systemName);
+                    continue;
+                }
+            }
+
+            foreach (var worker in batch)
+            {
+                try
+                {
+                    var observation = observations?.GetValueOrDefault(worker.Id);
+                    if (observations is not null && observation is not { IsCurrent: true }) continue;
+                    if (await inspect(worker.WorkflowProvenance!, worker.Id, worker.Work.Definition.Name,
+                        false, token, observation?.Run) != WorkflowClaimStatus.ParentCanceled) continue;
+                    if (!ReferenceEquals(this.getTrackedWorker(worker.Id), worker)) continue;
+                    await cancel(worker, token);
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+                {
+                    this.logger?.LogWarning(error, "Unable to settle canceled workflow child {WorkerId}", worker.Id);
+                }
+            }
+        }
+    }
+
+    private IEnumerable<WorkerRecord> LeasedChildren()
+    {
+        foreach (var lease in this.durability.ActiveLeases)
+        {
+            var worker = this.getTrackedWorker(lease.WorkerId);
+            if (worker is { WorkflowProvenance: not null, IsFinal: false } &&
+                (this.lifecycle is null || worker.LifecycleLease == lease))
+                yield return worker;
+        }
     }
 
     public bool HasLease(WorkerId workerId) => this.durability.HasLease(workerId);
@@ -286,7 +537,7 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
 
         if (worker.State is WorkerState.Failed)
         {
-            this.durability.RetainFailed(worker.Id, worker.StateChangedAt, worker.Messages);
+            worker.FailureRetention = this.durability.RetainFailed(worker.Id, worker.StateChangedAt, worker.Messages);
         }
     }
 
@@ -301,7 +552,35 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
                 "Durable completion is not enabled for this worker. Configure the work with CompleteDurably before calling IWorkExecutionContext.CompleteDurably.");
         }
 
+        if (worker.WorkflowProvenance is not null)
+        {
+            if (transaction is not IWorkflowChildCompletionTransaction completion || this.PrepareReceipt is null)
+            {
+                throw new NotSupportedException(
+                    "CompleteDurably for a workflow child requires IWorkflowChildCompletionTransaction and transactional receipt support.");
+            }
+
+            return this.CompleteWorkflowChild(worker, completion, this.PrepareReceipt(worker, completion, cancellationToken), cancellationToken);
+        }
+
         return this.durability.CompleteDurably(worker.Id, transaction, cancellationToken);
+    }
+
+    private async Task CompleteWorkflowChild(WorkerRecord worker, IWorkflowChildCompletionTransaction transaction,
+        WorkflowReceiptPlan plan, CancellationToken cancellationToken)
+    {
+        worker.BeginWorkflowCompletion();
+        try
+        {
+            var lease = await this.durability.CompleteDurably(worker.Id, transaction, cancellationToken, plan.Stage);
+            var read = plan.ReadCommitted;
+            worker.ResolveWorkflowCompletion = () => this.durability.ResolveWorkflowCompletion(lease!, read);
+        }
+        catch
+        {
+            worker.AbandonWorkflowCompletion();
+            throw;
+        }
     }
 
     public IReadOnlyList<WorkerSnapshot> GetSubjectWorkers(WorkSubjectId subjectId)
@@ -310,14 +589,35 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
     public IReadOnlyList<WorkerSnapshot> GetSubjectWorkers(WorkDefinitionId definitionId, WorkSubjectId subjectId)
         => this.idempotency.GetSubjectWorkers(definitionId, subjectId);
 
-    private async Task AcceptPersistedQueueEntry(
-        WorkQueueDurabilityEntry entry,
-        CancellationToken cancellationToken)
+    private async Task AcceptPersistedQueueEntries(IReadOnlyList<WorkQueueDurabilityEntry> entries, CancellationToken token)
     {
-        var materialized = await this.MaterializePersistedQueueEntry(entry, cancellationToken);
-        if (materialized is not null)
+        IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>? observed = null;
+        WorkflowExecutionChecks? checks = null;
+        if (entries.Count > 1 && this.lifecycle is IWorkflowClaimStore store && this.systemName is not null)
         {
-            await this.persistedWorkerMaterialized(materialized, cancellationToken);
+            var claims = entries.Where(e => e.WorkflowProvenance is not null)
+                .Select(e => new WorkflowChildClaim(e.WorkflowProvenance!.RunId, e.Lease)).ToArray();
+            if (claims.Length > 1)
+            {
+                try
+                {
+                    observed = await store.ReadWorkflowClaims(this.systemName, claims, token);
+                    checks = new WorkflowExecutionChecks(store, this.systemName, this.getSystemExecutionToken());
+                }
+                catch (Exception error) when (!token.IsCancellationRequested && WorkerLifecycleExceptions.IsNonCritical(error))
+                {
+                    // Do not abandon unrelated entries in the same leased batch.
+                    this.logger?.LogWarning(error, "Cannot validate the workflow claims for {System}", this.systemName);
+                    observed = new Dictionary<WorkerId, WorkflowClaimObservation>();
+                }
+            }
+        }
+
+        foreach (var entry in entries)
+        {
+            token.ThrowIfCancellationRequested();
+            var materialized = await this.MaterializePersistedQueueEntry(entry, token, observed, checks);
+            if (materialized is not null) await this.persistedWorkerMaterialized(materialized, token);
         }
     }
 
@@ -325,7 +625,9 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
         WorkQueueDurabilityFailedEntry entry,
         CancellationToken cancellationToken)
     {
-        if (this.workers.ContainsKey(entry.Lease.WorkerId) ||
+        var previous = this.getTrackedWorker(entry.Lease.WorkerId);
+        if (previous is { CanReclaimAfterLeaseLoss: false } ||
+            await this.InspectRecovery(entry.WorkflowProvenance, entry.Lease, entry.DefinitionName, cancellationToken) is not { } status ||
             !this.catalog.TryGetWork(entry.DefinitionName, out var registeredWork))
         {
             return;
@@ -345,19 +647,12 @@ internal sealed class WorkerPersistenceCoordinator : IWorkerPersistenceCoordinat
             entry.FailedAt,
             entry.WorkflowProvenance);
 
-        await record.Recover(this.lifecycle, entry.Lease, cancellationToken, systemLifetime: this.getSystemExecutionToken());
+        if (!await this.TryRecoverClaim(record, entry.Lease, status, cancellationToken)) return;
         lock (this.sync)
         {
-            if (this.workers.ContainsKey(entry.Lease.WorkerId))
-            {
-                return;
-            }
-
-            this.acceptWorkerIntoMemory(record);
+            if (!this.AcceptClaim(record, previous, entry.Lease, cancellationToken, retained: true)) return;
         }
 
-        this.durability.TrackLease(record.Id, entry.Lease);
-        this.durability.TrackRetainedFailure(record.Id);
         await this.persistedWorkerMaterialized(
             new WorkerPersistenceMaterializedWorker(
                 record,

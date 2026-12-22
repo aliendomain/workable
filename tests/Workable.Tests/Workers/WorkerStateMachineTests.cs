@@ -54,97 +54,59 @@ public sealed class WorkerStateMachineTests
         Assert.Equal(expectedRemoval, transition.RemovesWorker);
     }
 
-    [Theory]
-    [InlineData(WorkerState.Queued, false, WorkerState.Queued, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Queued, true, WorkerState.Queued, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Running, false, WorkerState.Completed, WorkCompletionStatus.Completed)]
-    [InlineData(WorkerState.Running, true, WorkerState.Failed, WorkCompletionStatus.Failed)]
-    [InlineData(WorkerState.Waiting, false, WorkerState.Waiting, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Waiting, true, WorkerState.Waiting, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Retrying, false, WorkerState.Retrying, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Retrying, true, WorkerState.Retrying, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Pausing, false, WorkerState.Paused, WorkCompletionStatus.Paused)]
-    [InlineData(WorkerState.Pausing, true, WorkerState.Paused, WorkCompletionStatus.Paused)]
-    [InlineData(WorkerState.Paused, false, WorkerState.Paused, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Paused, true, WorkerState.Paused, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Interrupting, false, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Interrupting, true, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Interrupted, false, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Interrupted, true, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Canceling, false, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Canceling, true, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Canceled, false, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Canceled, true, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Completed, false, WorkerState.Completed, WorkCompletionStatus.Completed)]
-    [InlineData(WorkerState.Completed, true, WorkerState.Completed, WorkCompletionStatus.Completed)]
-    [InlineData(WorkerState.Failed, false, WorkerState.Failed, WorkCompletionStatus.Failed)]
-    [InlineData(WorkerState.Failed, true, WorkerState.Failed, WorkCompletionStatus.Failed)]
-    public void CompletionTransitionRulesAreExplicit(
-        WorkerState state,
-        bool hasErrors,
-        WorkerState expectedNextState,
-        WorkCompletionStatus expectedStatus)
+    // Rows give the outcome for success, failure, cancellation and interruption respectively.
+    // A null result denotes an invalid completion that leaves the source state unchanged.
+    public static TheoryData<WorkerState, WorkerState?, WorkerState?, WorkerState?, WorkerState?> Completions => new()
     {
-        var transition = WorkerStateMachine.Complete(state, hasErrors);
+        { WorkerState.Queued, null, null, null, null },
+        { WorkerState.Running, WorkerState.Completed, WorkerState.Failed, WorkerState.Canceled, WorkerState.Interrupted },
+        { WorkerState.Waiting, null, null, WorkerState.Canceled, WorkerState.Interrupted },
+        { WorkerState.Retrying, null, null, WorkerState.Canceled, WorkerState.Interrupted },
+        { WorkerState.Pausing, WorkerState.Paused, WorkerState.Paused, WorkerState.Paused, WorkerState.Paused },
+        { WorkerState.Paused, null, null, WorkerState.Paused, WorkerState.Paused },
+        { WorkerState.Interrupting, WorkerState.Interrupted, WorkerState.Interrupted, null, WorkerState.Interrupted },
+        { WorkerState.Interrupted, WorkerState.Interrupted, WorkerState.Interrupted, WorkerState.Interrupted, WorkerState.Interrupted },
+        { WorkerState.Canceling, WorkerState.Canceled, WorkerState.Canceled, WorkerState.Canceled, null },
+        { WorkerState.Canceled, WorkerState.Canceled, WorkerState.Canceled, WorkerState.Canceled, WorkerState.Canceled },
+        { WorkerState.Completed, WorkerState.Completed, WorkerState.Completed, WorkerState.Completed, WorkerState.Completed },
+        { WorkerState.Failed, WorkerState.Failed, WorkerState.Failed, WorkerState.Failed, WorkerState.Failed },
+        { WorkerState.Suspended, WorkerState.Suspended, WorkerState.Suspended, WorkerState.Suspended, WorkerState.Suspended },
+    };
 
-        Assert.Equal(expectedNextState, transition.NextState);
-        Assert.Equal(expectedStatus, transition.CompletionStatus);
-    }
+    [Fact]
+    public void EverySourceStateHasOneIndependentCompletionRule()
+        => Assert.Equal(Enum.GetValues<WorkerState>(), Completions.Select(row => (WorkerState)row[0]).Order());
 
     [Theory]
-    [InlineData(WorkerState.Queued, false)]
-    [InlineData(WorkerState.Running, false)]
-    [InlineData(WorkerState.Waiting, false)]
-    [InlineData(WorkerState.Retrying, false)]
-    [InlineData(WorkerState.Pausing, false)]
-    [InlineData(WorkerState.Paused, false)]
-    [InlineData(WorkerState.Interrupting, false)]
-    [InlineData(WorkerState.Interrupted, false)]
-    [InlineData(WorkerState.Canceling, false)]
-    [InlineData(WorkerState.Canceled, true)]
-    [InlineData(WorkerState.Completed, true)]
-    [InlineData(WorkerState.Failed, false)]
-    public void FinalStateRulesAreExplicit(WorkerState state, bool expected)
+    [MemberData(nameof(Completions))]
+    public void CompletionAndClassificationRulesAreExplicit(
+        WorkerState state, WorkerState? success, WorkerState? failure, WorkerState? cancellation, WorkerState? interruption)
     {
-        Assert.Equal(expected, WorkerStateMachine.IsFinal(state));
+        Assert.Equal(ExpectedFinal(state), WorkerStateMachine.IsFinal(state));
+        Assert.Equal(ExpectedTransitioning(state), WorkerStateMachine.IsTransitioning(state));
+        Assert.Equal(Expected(success), WorkerStateMachine.Complete(state, false));
+        Assert.Equal(Expected(failure), WorkerStateMachine.Complete(state, true));
+        Assert.Equal(Expected(cancellation), WorkerStateMachine.CompleteCancellation(state));
+        Assert.Equal(Expected(interruption), WorkerStateMachine.CompleteInterruption(state));
+
+        WorkerCompletionTransition Expected(WorkerState? target) => new(target ?? state, target switch
+        {
+            null => WorkCompletionStatus.Invalid,
+            WorkerState.Completed => WorkCompletionStatus.Completed,
+            WorkerState.Failed => WorkCompletionStatus.Failed,
+            WorkerState.Canceled => WorkCompletionStatus.Canceled,
+            WorkerState.Interrupted => WorkCompletionStatus.Interrupted,
+            WorkerState.Paused => WorkCompletionStatus.Paused,
+            WorkerState.Suspended => WorkCompletionStatus.Suspended,
+            _ => throw new InvalidOperationException($"Missing completion status for {target}"),
+        });
     }
 
-    [Theory]
-    [InlineData(WorkerState.Pausing, WorkerState.Paused, WorkCompletionStatus.Paused)]
-    [InlineData(WorkerState.Running, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Canceling, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Retrying, WorkerState.Canceled, WorkCompletionStatus.Canceled)]
-    [InlineData(WorkerState.Interrupted, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Queued, WorkerState.Queued, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Completed, WorkerState.Completed, WorkCompletionStatus.Completed)]
-    public void CancellationCompletionRulesAreExplicit(
-        WorkerState state,
-        WorkerState expectedNextState,
-        WorkCompletionStatus expectedStatus)
-    {
-        var transition = WorkerStateMachine.CompleteCancellation(state);
+    private static bool ExpectedFinal(WorkerState state)
+        => state is WorkerState.Canceled or WorkerState.Completed;
 
-        Assert.Equal(expectedNextState, transition.NextState);
-        Assert.Equal(expectedStatus, transition.CompletionStatus);
-    }
-
-    [Theory]
-    [InlineData(WorkerState.Running, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Interrupting, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Waiting, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Retrying, WorkerState.Interrupted, WorkCompletionStatus.Interrupted)]
-    [InlineData(WorkerState.Queued, WorkerState.Queued, WorkCompletionStatus.Invalid)]
-    [InlineData(WorkerState.Completed, WorkerState.Completed, WorkCompletionStatus.Completed)]
-    public void InterruptionCompletionRulesAreExplicit(
-        WorkerState state,
-        WorkerState expectedNextState,
-        WorkCompletionStatus expectedStatus)
-    {
-        var transition = WorkerStateMachine.CompleteInterruption(state);
-
-        Assert.Equal(expectedNextState, transition.NextState);
-        Assert.Equal(expectedStatus, transition.CompletionStatus);
-    }
+    private static bool ExpectedTransitioning(WorkerState state)
+        => state is WorkerState.Pausing or WorkerState.Interrupting or WorkerState.Canceling;
 
     private static void AddExpectedTransitions(TheoryData<WorkerState, WorkAction, WorkActionStatus, WorkerState?, bool, bool> data, WorkerState state)
     {
@@ -180,7 +142,7 @@ public sealed class WorkerStateMachineTests
                 Add(data, state, action, ConflictOr(state, false), nextState: null);
                 break;
             case WorkAction.Purge:
-                Add(data, state, action, PurgeStatus(state), nextState: null, removesWorker: WorkerStateMachine.IsFinal(state));
+                Add(data, state, action, PurgeStatus(state), nextState: null, removesWorker: ExpectedFinal(state));
                 break;
             default:
                 throw new InvalidOperationException($"Worker action '{action}' is not covered by transition tests.");
@@ -222,7 +184,7 @@ public sealed class WorkerStateMachineTests
         };
 
     private static WorkActionStatus CancelStatus(WorkerState state)
-        => ConflictOr(state, !WorkerStateMachine.IsFinal(state));
+        => ConflictOr(state, !ExpectedFinal(state));
 
     private static WorkerState? CancelNextState(WorkerState state)
         => state switch
@@ -239,10 +201,10 @@ public sealed class WorkerStateMachineTests
         => state is WorkerState.Waiting or WorkerState.Retrying ? WorkerState.Queued : null;
 
     private static WorkActionStatus PurgeStatus(WorkerState state)
-        => ConflictOr(state, WorkerStateMachine.IsFinal(state));
+        => ConflictOr(state, ExpectedFinal(state));
 
     private static WorkActionStatus ConflictOr(WorkerState state, bool accepted)
-        => WorkerStateMachine.IsTransitioning(state)
+        => ExpectedTransitioning(state)
             ? WorkActionStatus.Conflict
             : accepted
                 ? WorkActionStatus.Accepted

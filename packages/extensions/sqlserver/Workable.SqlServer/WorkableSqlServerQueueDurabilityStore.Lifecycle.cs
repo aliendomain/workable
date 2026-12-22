@@ -45,6 +45,24 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
                 SELECT 0;
                 RETURN;
             END;
+            -- A remote parent can cancel while an authorized reviewer is deciding.
+            -- Order the decision and the parent update in the same queue-then-run
+            -- lock order used by transactional completion. Withdrawal remains legal.
+            IF @review = 1
+            BEGIN
+                DECLARE @run uniqueidentifier;
+                SELECT @run = CONVERT(uniqueidentifier, JSON_VALUE(WorkflowProvenanceJson, '$.runId.value'))
+                FROM {this.entriesTable} WHERE WorkerId = @id;
+                IF @run IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM {this.workflowRunsTable} WITH (HOLDLOCK, FORCESEEK)
+                    WHERE RunId = @run AND PersistenceScope = @system
+                      AND (Status = N'Canceled' OR PendingControlAction = N'Cancel'))
+                BEGIN
+                    ROLLBACK;
+                    SELECT @run;
+                    RETURN;
+                END;
+            END;
             IF @generation = 1
                 INSERT INTO {this.Schema}.WorkRecovery (WorkerId, Generation, RecoveryJson) VALUES (@id, @generation, @json);
             ELSE
@@ -65,11 +83,16 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
         Add(command, "@json", JsonSerializer.Serialize(next, JsonOptions));
         Add(command, "@held", next.State is WorkerState.Paused or WorkerState.Suspended);
         Add(command, "@running", next.State == WorkerState.Running);
+        Add(command, "@review", audit is { Decision: not "Withdrawn" } ||
+            next is { State: WorkerState.Queued, Resolution: not null });
         Add(command, "@request", audit?.Request.Id);
         Add(command, "@decidedAt", audit?.DecidedAt);
         Add(command, "@retainUntil", audit?.RetainUntil);
         Add(command, "@decision", audit is null ? null : JsonSerializer.Serialize(audit, JsonOptions));
-        if (await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken) is not 1)
+        var outcome = await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken);
+        if (outcome is Guid run)
+            throw new WorkflowPersistenceConflictException(new WorkflowRunId(run)) { CanceledChild = lease.WorkerId };
+        if (outcome is not 1)
         {
             throw new WorkQueueDurabilityLeaseLostException(lease);
         }
@@ -110,6 +133,24 @@ internal sealed partial class WorkableSqlServerQueueDurabilityStore
             """;
         Add(command, "@system", NormalizeWorkSystemName(systemName));
         return (int)(await command.WithDmlOptions().ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    public async Task ReleaseUnusedReservation(WorkQueueDurabilityLease lease, CancellationToken cancellationToken)
+    {
+        await using var connection = new SqlConnection(this.options.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        // A late rejection must never release a replacement owner's reservation.
+        // Keep the lease and recovery payload intact until the normal handoff.
+        command.CommandText = $"""
+            UPDATE {this.queueTable}
+            SET ConcurrencyBucket = NULL
+            WHERE WorkerId = @id AND LeaseId = @lease AND LeaseExpiresAt > SYSDATETIMEOFFSET()
+                AND Disposition = N'Ready' AND HasPersistentConcurrency = 1 AND ConcurrencyBucket = N'Executing';
+            """;
+        Add(command, "@id", lease.WorkerId.Value);
+        Add(command, "@lease", lease.LeaseId);
+        await command.WithDmlOptions().ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<bool> TryReserveExecution(WorkQueueDurabilityLease lease, CancellationToken cancellationToken)

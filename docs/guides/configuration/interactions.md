@@ -44,23 +44,27 @@ Transient retry creates additional worker iterations. If an execution attempt th
 
 When a retry succeeds, recurrence records a successful iteration. When retries are exhausted, recurrence records a failed iteration and then applies `ContinueAfterFailure` and `CircuitBreakerFailureThreshold`.
 
+A live occurrence keeps the retry budget and interval it started with. Changing either setting leaves an armed deadline in place. The next occurrence uses the updated settings. Disabling recurrence ends a recurrence wait, but a worker in `Retrying` still waits for its current backoff. Use `Push` to run that retry early.
+
+Pausing or canceling during backoff clears the pending retry number and deadline. Starting a paused worker begins a fresh attempt. A delayed callback from the previous execution cannot start that attempt or shorten its next wait. When pause or cancellation wins while an executor is returning, the runtime reports that outcome and suppresses retry, recurrence wait and circuit-open events for the late result.
+
 Because retries and recurrence both operate inside one worker lifecycle, `IWorkerHandle.WaitForCompletion(...)` does not return on the first failed attempt. It returns only when the worker reaches a terminal completion state.
 
 ## Start And Recurrence
 
-Start policies wait for worker lifecycle points, not recurrence iteration points.
+In-memory start policies can wait for worker lifecycle points. [Durable enqueue](start.md#durable-acceptance) returns at acceptance.
 
-With recurring work, `StartAndReturnAfterCompleted` waits until the recurring worker reaches a completion state. It does not return after the first successful iteration. A recurring worker can continue indefinitely, so a queue call using `StartAndReturnAfterCompleted` can also wait indefinitely unless recurrence stops through cancellation, shutdown interruption, pause, reconfiguration, circuit breaker behavior, or another terminal outcome.
+With in-memory recurring work, `StartAndReturnAfterCompleted` waits until the recurring worker reaches a completion state. It does not return after the first successful iteration. A recurring worker can continue indefinitely, so a queue call using `StartAndReturnAfterCompleted` can also wait indefinitely unless recurrence stops through cancellation, shutdown interruption, pause, reconfiguration, circuit breaker behavior, or another terminal outcome.
 
 The same is true for `IWorkerHandle.WaitForCompletion(...)`. A recurring worker handle can remain incomplete indefinitely until the worker leaves the recurring lifecycle.
 
-For recurring work, `StartAndReturnAfterAccepted` is usually the most natural fire-and-observe policy. Use `StartAndReturnAfterStarted` when the caller needs to know that the first iteration actually began.
+For recurring work, `StartAndReturnAfterAccepted` is usually the most natural fire-and-observe policy. For in-memory work, `StartAndReturnAfterStarted` waits for the first start or an earlier completion.
 
 ## Start And Concurrency
 
 Start configuration controls when queueing returns to the caller. Concurrency can delay the lifecycle point the start policy is waiting for.
 
-With `StartAndReturnAfterStarted`, a queue call waits until the worker actually starts. If concurrency defers the worker, the queue call waits while the worker remains queued. With `StartAndReturnAfterCompleted`, the queue call waits through deferred start and execution.
+With `StartAndReturnAfterStarted`, an in-memory queue call waits until the worker starts or reaches an earlier completion. If concurrency defers the worker, the queue call waits while the worker remains queued. With `StartAndReturnAfterCompleted`, the queue call waits through deferred start and execution.
 
 With `DoNotStart`, queueing accepts the worker but leaves it queued. Concurrency capacity is reserved when the worker is started, not when the worker is accepted.
 
@@ -69,7 +73,7 @@ After an operator starts a durable worker, a recovered retry continues at its sa
 Manual start honors `OverrideBehavior`.
 
 - `Strict` requires capacity before a manual start can move the worker to execution.
-- `Flexible` allows a manual start to override capacity.
+- `Flexible` allows a manual start to override local capacity. SQL execution reservations still require a free slot.
 
 ## Idempotency And Recurrence
 
@@ -107,7 +111,9 @@ Durable queueing selects persistent coordination storage. If idempotency is enab
 
 Local concurrency coordinates inside one work system process. It is still useful for ordinary in-memory work and for single-process durable workers.
 
-Persistence-backed concurrency is for durable work shared by multiple runtimes. SQL Server enforces the limit while claiming durable queue rows, before the worker is materialized in memory. That means competing servers sharing the same work system name, definition name, and concurrency scope cannot both start work for a full concurrency group.
+Persistence-backed concurrency is for durable work shared by multiple runtimes. SQL Server normally enforces the limit when claiming rows. A fresh manual worker can be claimed for control without occupying an execution slot. It competes for a slot at explicit start, including after approval or a change of owner. Previously started retries and recurring waits still count against capacity. That means competing servers sharing the same work system name, definition name, and concurrency scope cannot both start work for a full concurrency group.
+
+The built-in SQL Server provider returns unused execution capacity when a host skips a ready worker during [application upgrade recovery](worker-lifecycle.md#changing-application-versions). The lease still prevents immediate replay of the rejected worker. Other workers in the same group can use the returned slot. For a durable workflow child the host checks the parent and lease again at execution. A child that loses permission while waiting for capacity cannot use an earlier read to start. If a validation error prevents execution the SQL provider attempts to release the unused reservation under that same lease.
 
 The supported persistence-backed concurrency shape is:
 
@@ -146,6 +152,8 @@ Workable does not create the developer's transaction. Executor code creates the 
 If durable completion is enabled and executor code returns success without calling `CompleteDurably(...)`, Workable fails the execution instead of marking it completed. That failure is intentional because otherwise the durable row could be replayed even though the in-memory execution reported success.
 
 Durable completion requires durable queueing or persistent coordination with idempotency enabled, and it is not supported for recurring work.
+
+For workflow children, the provider must support [transactional receipts](queue-durability.md#transactional-workflow-results). A transactional `DispatchEach` source must supply its result before commit. A committed receipt takes precedence over a late execution error or retry request.
 
 ## Retention And Failure
 

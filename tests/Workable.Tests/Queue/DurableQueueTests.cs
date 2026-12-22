@@ -1325,6 +1325,86 @@ public sealed partial class DurableQueueTests
                 log.Message.Contains("ready-work reader", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PendingCleanupCannotUseAReplacementLeaseOrBecomeUnleased(bool retain, bool reclaimed)
+    {
+        using var lifetime = new CancellationTokenSource();
+        var store = new InMemoryDurableQueueStore { SupportsFailedWorkerRecovery = true };
+        var id = WorkerId.New();
+        var coordinator = CreateCoordinator(store, (_, _) => Task.CompletedTask, lifetime.Token);
+        var original = new WorkQueueDurabilityLease(id, "original", "old");
+        coordinator.TrackLease(id, original);
+        Task pending = Task.CompletedTask;
+        if (retain)
+        {
+            pending = coordinator.RetainFailed(id, DateTimeOffset.UtcNow, [WorkMessage.Error("old", "Failed")]);
+        }
+        else
+        {
+            coordinator.DeleteFinal(id);
+        }
+        Assert.Equal(1, coordinator.Diagnostics.PendingCleanupCount);
+        coordinator.HandleLostLeases([original]);
+        if (reclaimed)
+        {
+            coordinator.TrackLease(id, new WorkQueueDurabilityLease(id, "replacement", "new"));
+        }
+
+        // Release the cleanup consumer only after the ownership change.
+        coordinator.StartBackgroundTasks();
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(3);
+            await coordinator.StopBackgroundTasks(default).WaitAsync(timeout);
+            await pending.WaitAsync(timeout);
+            Assert.Empty(store.DeletedFinalWorkers);
+            Assert.Empty(store.RetainedFailedWorkers);
+            Assert.Equal(reclaimed, coordinator.HasLease(id));
+            Assert.Equal(0, coordinator.Diagnostics.PendingCleanupCount);
+            if (reclaimed)
+            {
+                coordinator.DeleteFinal(id);
+                await coordinator.StopBackgroundTasks(default).WaitAsync(timeout);
+                Assert.Equal(id, Assert.Single(store.DeletedFinalWorkers));
+                Assert.False(coordinator.HasLease(id));
+            }
+        }
+        finally
+        {
+            lifetime.Cancel();
+        }
+    }
+
+    [Fact]
+    public async Task FinalCleanupQueuedDuringLegacyFailureRetentionStillDeletesTheRetainedWorker()
+    {
+        using var lifetime = new CancellationTokenSource();
+        var store = new InMemoryDurableQueueStore { SupportsFailedWorkerRecovery = false };
+        var id = WorkerId.New();
+        var coordinator = CreateCoordinator(store, (_, _) => Task.CompletedTask, lifetime.Token);
+        coordinator.TrackLease(id, new WorkQueueDurabilityLease(id, "original", "lease"));
+        store.DuringRetention = () => coordinator.DeleteFinal(id);
+        coordinator.StartBackgroundTasks();
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(3);
+            await coordinator.RetainFailed(id, DateTimeOffset.UtcNow, []).WaitAsync(timeout);
+            await coordinator.StopBackgroundTasks(default).WaitAsync(timeout);
+            Assert.Equal(id, Assert.Single(store.RetainedFailedWorkers));
+            Assert.Equal(id, Assert.Single(store.DeletedFinalWorkers));
+            Assert.False(coordinator.HasLease(id));
+            Assert.Equal(0, coordinator.Diagnostics.PendingCleanupCount);
+        }
+        finally
+        {
+            lifetime.Cancel();
+        }
+    }
+
     [Fact]
     public async Task CleanupRetriesAfterDeleteFailureAndLogsIt()
     {
@@ -1370,7 +1450,8 @@ public sealed partial class DurableQueueTests
         coordinator.TrackLease(workerId, new WorkQueueDurabilityLease(workerId, "test-owner", "retention-retry-lease"));
 
         coordinator.StartBackgroundTasks();
-        coordinator.RetainFailed(workerId, DateTimeOffset.UtcNow, []);
+        await coordinator.RetainFailed(workerId, DateTimeOffset.UtcNow, []).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Contains(workerId, store.RetainedFailedWorkers);
         await TestEventually.Until(
             () => coordinator.Diagnostics.PendingCleanupCount == 0,
             "Expected failed-worker retention to retry and complete.",
@@ -1379,7 +1460,6 @@ public sealed partial class DurableQueueTests
         await coordinator.StopBackgroundTasks(CancellationToken.None);
 
         Assert.True(store.RetainFailedAttempts >= 2);
-        Assert.Contains(workerId, store.RetainedFailedWorkers);
         Assert.Contains(
             logger.Entries,
             entry => entry.Level == LogLevel.Warning &&
@@ -1428,6 +1508,36 @@ public sealed partial class DurableQueueTests
         lifetime.Cancel();
 
         Assert.Equal(workerId, lostWorkerId);
+    }
+
+    [Theory]
+    [InlineData("committed")]
+    [InlineData("rollback")]
+    [InlineData("read-failed")]
+    [InlineData("lease-lost")]
+    public async Task ResolveWorkflowOutcomeBeforeAllowingAnotherAttempt(string outcome)
+    {
+        var lease = new WorkQueueDurabilityLease(WorkerId.New(), "owner", "current");
+        var store = new InMemoryDurableQueueStore { LoseLeaseOnRenew = outcome == "lease-lost" };
+        var lost = new List<WorkerId>();
+        var coordinator = CreateCoordinator(store, (_, _) => Task.CompletedTask, leaseLost: lost.Add);
+        var committed = WorkExecutionResult.Success(WorkOutput.FromValue("committed"));
+        var resolve = coordinator.ResolveWorkflowCompletion(lease, () =>
+            outcome == "read-failed" ? throw new TimeoutException() :
+            Task.FromResult(outcome == "committed" ? committed : null));
+
+        if (outcome is "read-failed" or "lease-lost")
+        {
+            await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => resolve);
+            Assert.Equal(lease.WorkerId, Assert.Single(lost));
+        }
+        else
+        {
+            Assert.Same(outcome == "committed" ? committed : null, await resolve);
+            Assert.Empty(lost);
+        }
+        Assert.Equal(outcome is "rollback" or "lease-lost" ? 1 : 0, store.RenewLeaseAttempts);
+        Assert.Equal(outcome == "rollback", coordinator.HasLease(lease.WorkerId));
     }
 
     [Fact]
@@ -1594,7 +1704,10 @@ public sealed partial class DurableQueueTests
             new WorkSystemIdempotencyDiagnosticsTracker(),
             () => !lifetimeToken.IsCancellationRequested,
             () => lifetimeToken,
-            acceptPersistedEntry,
+            async (entries, token) =>
+            {
+                foreach (var entry in entries) await acceptPersistedEntry(entry, token);
+            },
             leaseLost ?? (_ => { }),
             logger,
             readerPollInterval: pollInterval ?? TimeSpan.FromMilliseconds(10),
@@ -1664,8 +1777,14 @@ public sealed partial class DurableQueueTests
             }
         }
 
-        public Task Save(WorkQueueDurabilityLease lease, WorkRecovery next, WorkApprovalRecord? audit, CancellationToken token)
+        internal Func<WorkApprovalRecord, bool, Task>? ApprovalWriteBoundary { get; init; }
+
+        public async Task Save(WorkQueueDurabilityLease lease, WorkRecovery next, WorkApprovalRecord? audit, CancellationToken token)
         {
+            if (audit is not null && this.ApprovalWriteBoundary is not null)
+            {
+                await this.ApprovalWriteBoundary(audit, false);
+            }
             lock (this.sync)
             {
                 this.OnLifecycleWrite?.Invoke(lease, next, false);
@@ -1679,7 +1798,10 @@ public sealed partial class DurableQueueTests
                 this.OnLifecycleWrite?.Invoke(lease, next, true);
             }
 
-            return Task.CompletedTask;
+            if (audit is not null && this.ApprovalWriteBoundary is not null)
+            {
+                await this.ApprovalWriteBoundary(audit, true);
+            }
         }
 
         public Task<IReadOnlyList<WorkApprovalRecord>> ApprovalHistory(string? name, WorkerId id, CancellationToken token)
@@ -1719,6 +1841,7 @@ public sealed partial class DurableQueueTests
         public int InitializeAttempts { get; private set; }
 
         public bool ReportDrained { get; init; }
+        public WorkflowProvenance? ClaimedChild { get; init; }
 
         public int ClaimReadyFailuresRemaining { get; set; }
 
@@ -1749,6 +1872,8 @@ public sealed partial class DurableQueueTests
         public int DeleteFinalAttempts { get; private set; }
 
         public int RetainFailedFailuresRemaining { get; set; }
+
+        public Action? DuringRetention { get; set; }
 
         public int RetainFailedAttempts { get; private set; }
 
@@ -1881,7 +2006,7 @@ public sealed partial class DurableQueueTests
                     entry.RequestContext,
                     entry.CreatedAt)
                 {
-                    WorkflowProvenance = entry.WorkflowProvenance,
+                    WorkflowProvenance = entry.WorkflowProvenance ?? this.ClaimedChild,
                     ReadyQueueDrained = this.ReportDrained,
                 };
             }
@@ -1955,6 +2080,7 @@ public sealed partial class DurableQueueTests
                 this.RetainedFailedWorkers.AddRange(workers.Select(worker => worker.WorkerId));
             }
 
+            this.DuringRetention?.Invoke();
             return Task.CompletedTask;
         }
 

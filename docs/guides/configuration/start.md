@@ -6,11 +6,17 @@ For configuration source order, precedence, and override rules that apply to eve
 
 This is separate from `WithAutomaticStart`, which queues a new worker when the Workable system starts. Start configuration controls what happens after any worker is queued.
 
-## Settings
+## Durable acceptance
+
+With `QueueDurably()`, all policies return a handle after the store accepts the enqueue. The policy still controls automatic start. With a caller-owned transaction, commit before waiting for execution. A rollback leaves no worker. A handle waits for the worker on the local runtime, so use a cancellation token if another host can claim the row.
+
+Canceling a pending handle wait releases that caller. Other callers can continue waiting, and the worker remains accepted. If cancellation wins while the caller is waiting for local materialization, a later completion cannot turn that canceled wait into a success. A caller that already received completion keeps that result.
+
+## Settings for in-memory queueing
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `Policy` | `StartAndReturnAfterAccepted` | Controls whether the worker starts automatically and which lifecycle point the queue call waits for before returning. `DoNotStart` leaves the worker queued. `StartAndReturnAfterAccepted` returns after acceptance. `StartAndReturnAfterStarted` returns after execution begins. `StartAndReturnAfterCompleted` waits until the worker reaches a completion outcome. |
+| `Policy` | `StartAndReturnAfterAccepted` | Controls whether the worker starts automatically and which lifecycle point the queue call waits for before returning. `DoNotStart` leaves the worker queued. `StartAndReturnAfterAccepted` returns after acceptance. `StartAndReturnAfterStarted` returns after execution begins or an earlier completion such as a pause or cancellation. `StartAndReturnAfterCompleted` waits until the worker reaches a completion outcome. |
 
 ## Attribute Configuration
 
@@ -48,9 +54,9 @@ services.AddWorkableSystem(builder =>
 });
 ```
 
-After a worker is accepted, canceling the queue call's cancellation token cancels only the caller's wait. It does not cancel the accepted worker.
+Once a worker is accepted, canceling a deferred start or completion wait releases only that caller. The worker remains accepted and other callers can continue waiting on the same handle.
 
-When recurrence is enabled, `StartAndReturnAfterCompleted` can wait indefinitely because the worker does not complete after a successful iteration. It returns only when the recurring worker actually leaves the recurring lifecycle.
+For in-memory queueing with recurrence, `StartAndReturnAfterCompleted` can wait indefinitely because the worker does not complete after a successful iteration. It returns only when the recurring worker actually leaves the recurring lifecycle.
 
 ## Queue-Time Configuration
 
@@ -81,5 +87,5 @@ var outcome = await system.Workers.Reconfigure(
 
 ## Related Interactions
 
-- [Start And Recurrence](interactions.md#start-and-recurrence): `StartAndReturnAfterCompleted` waits for the recurring worker lifecycle to finish, not for one iteration.
+- [Start And Recurrence](interactions.md#start-and-recurrence): With in-memory queueing, `StartAndReturnAfterCompleted` waits for the recurring worker lifecycle to finish, not for one iteration.
 - [Start And Concurrency](interactions.md#start-and-concurrency): concurrency can delay the lifecycle point that queueing waits for.

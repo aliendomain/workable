@@ -4,6 +4,85 @@ namespace Workable.Tests;
 
 public sealed partial class DurableQueueTests
 {
+    [Fact]
+    public async Task CompletionRejectsCancellationWhileFinalDeleteIsPending()
+    {
+        var store = new InMemoryDurableQueueStore { BlockDeleteFinal = true };
+        var calls = 0;
+        var running = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var system = LifecycleSystem(store, async (_, _, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            running.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return WorkExecutionResult.Success();
+        }, c => c.EnableCheckpoints());
+        await system.Start();
+        try
+        {
+            var handle = await system.Queue.Enqueue("lifecycle");
+            await running.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var before = RequiredWorker(await system.Query.Worker(RequiredWorkerId(handle)));
+            release.TrySetResult();
+            await store.WaitForDeleteFinalStarted(TimeSpan.FromSeconds(5));
+            var cancel = await system.Workers.Execute(before.Version, WorkAction.Cancel);
+            Assert.False(cancel.IsAccepted);
+            Assert.Equal(WorkCompletionStatus.Completed, (await WaitForCompletion(handle, TimeSpan.FromSeconds(5))).Status);
+            Assert.Equal(WorkerState.Completed, RequiredWorker(await system.Query.Worker(before.Id)).State);
+            store.ReleaseDeleteFinal.TrySetResult();
+            await store.WaitForDeletedFinalWorker(before.Id, TimeSpan.FromSeconds(5));
+            Assert.Equal(1, calls);
+        }
+        finally
+        {
+            release.TrySetResult();
+            store.ReleaseDeleteFinal.TrySetResult();
+        }
+    }
+
+    [Theory]
+    [InlineData(WorkStartPolicy.StartAndReturnAfterAccepted)]
+    [InlineData(WorkStartPolicy.StartAndReturnAfterStarted)]
+    [InlineData(WorkStartPolicy.StartAndReturnAfterCompleted)]
+    public async Task DurableEnqueueReturnsAtAcceptanceAndWaitersCancelIndependently(WorkStartPolicy policy)
+    {
+        var store = new InMemoryDurableQueueStore { HoldClaims = true };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        await using var system = LifecycleSystem(store, async (_, _, token) =>
+        {
+            Interlocked.Increment(ref calls);
+            entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return WorkExecutionResult.Success();
+        }, config => config.UseStart(new WorkStartConfiguration { Policy = policy }));
+        await system.Start();
+        var timeout = TimeSpan.FromSeconds(5);
+        var handle = await system.Queue.Enqueue("lifecycle").WaitAsync(timeout);
+        Assert.True(handle.QueueOutcome.IsAccepted);
+        Assert.Null(await system.Query.Worker(RequiredWorkerId(handle)));
+        using var caller = new CancellationTokenSource();
+        var canceled = handle.WaitForCompletion(caller.Token);
+        var other = handle.WaitForCompletion();
+        caller.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled.WaitAsync(timeout));
+        store.HoldClaims = false;
+        system.Queue.NotifyDurableWorkAvailable();
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            Assert.False(other.IsCompleted);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+        Assert.True((await other.WaitAsync(timeout)).IsCompletedSuccessfully);
+        Assert.Equal(1, calls);
+    }
+
     [Theory]
     [InlineData(WorkerState.Pausing, false)]
     [InlineData(WorkerState.Pausing, true)]
@@ -74,9 +153,10 @@ public sealed partial class DurableQueueTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LifecycleInteractionRestoredManualRetryContinuesWithoutStartingNewWork(bool limited)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task LifecycleInteractionRestoredManualRetryContinuesWithoutStartingNewWork(bool limited, bool missingDeadline)
     {
         var store = new InMemoryDurableQueueStore();
         var calls = 0;
@@ -106,7 +186,7 @@ public sealed partial class DurableQueueTests
         var saved = store.Recovery[id];
         Assert.Equal(1, saved.Retry);
         store.CapacityAvailable = !limited;
-        store.Recovery[id] = saved with { DueAt = DateTimeOffset.UtcNow.AddSeconds(-1) };
+        store.Recovery[id] = saved with { DueAt = missingDeadline ? null : DateTimeOffset.UtcNow.AddSeconds(-1) };
         store.Requeue(id);
         await system.Start();
         if (limited)

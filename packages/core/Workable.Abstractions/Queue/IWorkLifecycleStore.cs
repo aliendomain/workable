@@ -34,6 +34,30 @@ public sealed record WorkApprovalRecord(
     public bool ProjectionFailed { get; init; }
 }
 
+// Validation is scoped to one observation of the parent and the submitted leases.
+// Callers must obtain a new observation when queued work actually starts.
+internal sealed record WorkflowChildClaim(WorkflowRunId RunId, WorkQueueDurabilityLease Lease);
+
+// Compare elapsed time with SQL's remaining lease duration. This includes time
+// spent waiting for a reply and avoids comparing clocks on different machines.
+internal sealed record WorkflowClaimObservation(WorkflowRunPersistenceRecord Run, long RequestedAt, long RemainingMilliseconds)
+{
+    internal bool IsCurrent => System.Diagnostics.Stopwatch.GetElapsedTime(this.RequestedAt).TotalMilliseconds < this.RemainingMilliseconds;
+}
+
+internal interface IWorkflowClaimStore
+{
+    Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>> ReadWorkflowClaims(
+        string systemName, IReadOnlyList<WorkflowChildClaim> claims, CancellationToken token);
+}
+
+// A rejected claim will never execute. Let a provider free its reserved slot
+// while the lease still prevents this same reader from reclaiming it in a loop.
+internal interface IUnusedWorkReservationStore
+{
+    Task ReleaseUnusedReservation(WorkQueueDurabilityLease lease, CancellationToken cancellationToken);
+}
+
 /// <summary>Optional durable worker storage. Implementations must fence writes with the lease and expected generation.</summary>
 public interface IWorkLifecycleStore
 {

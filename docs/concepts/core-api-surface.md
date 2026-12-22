@@ -19,7 +19,7 @@ The core API defines the public shape of Workable for discovering work, queueing
 - `IWorkChangeStream` creates compact state-change subscriptions for UI refresh, view invalidation, and other latest-state consumers.
 - `IWorkSystemDiagnostics` exposes runtime diagnostics for execution-diagnostics persistence initialization, queue rejection, read-model projection, retention cleanup, concurrency backlog, durability loops, and idempotency duplicate rejection.
 - `Start` and `Stop` control system lifecycle.
-- `Stop` returns the shutdown grace period plus workers that were force-completed as interrupted because the grace period elapsed, including compact worker summaries and definition names.
+- `Stop` waits for workflow child finalization already in progress before flushing durable queue cleanup. It returns the shutdown grace period plus workers that were force-completed as interrupted because the grace period elapsed, including compact worker summaries and definition names.
 - `Stop` clears in-memory worker and iteration records after shutdown interruption completes.
 - `IWorkSystem` is asynchronously disposable.
 
@@ -58,12 +58,12 @@ Execution context also exposes the worker's creation `WorkRequestContext` (inclu
 - `WorkflowDefinition` mirrors work-definition metadata with name, category, description, schemas, authorization, revision, and version.
 - The workflow step graph supports `DispatchWork`, typed `DispatchEach` fan-out, `Parallel`, named sequential `Branch` bodies inside parallel sections, and `Join`.
 - Sibling branches execute concurrently. Each branch can contain dispatch, fan-out, nested parallel, and branch-local join steps in sequential order.
-- `DispatchEach` defaults canceled children to `Continue`; a step can instead use `Block` or `CancelWorkflow` without changing ordinary `DispatchWork` cancellation behavior.
+- `DispatchEach` defaults canceled children to `Continue`. The dispatch reports their cancellation, and outstanding counts and join pages exclude them. A step can instead use `Block` or `CancelWorkflow` without changing ordinary `DispatchWork` cancellation behavior.
 - Workflow steps dispatch existing work definitions; they do not introduce a separate executor implementation model.
 - Workflows start by name with optional workflow input, forward the original actor, origin, and authentication state from `WorkRequestContext` to child work, add a system-reserved `workflow-run` identifier to child work input, and retain system-owned workflow provenance for its run, definition, and step.
 - `IWorkflowCommandDispatcher` provides a standardized in-process start-and-optionally-wait path for callers that want system resolution, workflow authorization, execution, and completion mapping in one helper.
 - Persisted workflow runs and queued workers retain actor, origin, and authentication state from `WorkRequestContext`, but do not retain precomputed authorization snapshots.
-- Workflow actions are `Start`, `Pause`, and `Cancel`. `Paused` and `Blocked` workflow runs can be started again, and blocked runs also resume automatically when their outstanding failed child workers are restarted and later complete successfully.
+- Workflow actions are `Start`, `Pause`, and `Cancel`. `Paused` and `Blocked` workflow runs can be started again, and a blocked branch resumes automatically as soon as its own join or fan-out dependencies are satisfied. A top-level join still waits for all outstanding work in its scope.
 - Non-durable workflows keep run state in memory.
 - Durable workflows require a named system, persist run state through `IWorkPersistenceStore`, upgrade child dispatches to durable queueing, and resume incomplete runs for that named system during system startup.
 - Non-durable workflows cannot dispatch child work whose effective queue configuration enables durable queueing.
@@ -83,6 +83,7 @@ Execution context also exposes the worker's creation `WorkRequestContext` (inclu
 
 - Queue work by passing the definition name to `IWorkQueueService`.
 - Schedule future work through `IWorkSystem.Schedules` or a caller-scoped `IWorkSystemSession.Schedules`; see [Runtime Scheduling](../guides/scheduling.md).
+- `CompleteDurably` on a workflow child requires `ITransactionalWorkflowReceiptStore` and an `IWorkflowChildCompletionTransaction` that shares the executor's business transaction. See [transactional workflow results](../guides/configuration/queue-durability.md#transactional-workflow-results).
 - After a caller-owned durable enqueue transaction commits, `IWorkQueueService.NotifyDurableWorkAvailable()` wakes the local reader while fallback polling continues to cover other processes and missed signals.
 - `IWorkCommandDispatcher` provides a standardized queue-and-optionally-wait path for callers that want system resolution, session creation, queueing, and completion mapping in one helper.
 - `IHttpContextWorkCommandDispatcher` is the ASP.NET Core convenience wrapper for that same path when the current `HttpContext` should define the `WorkRequestContext`.

@@ -19,6 +19,8 @@ Non-retryable declarative failures include:
 
 Each transient retry is a new worker iteration with a fresh execution scope. During retry backoff the worker state is `Retrying`, and `NextRunAt` indicates when the next retry iteration is scheduled.
 
+`RetryAttempt` is one-based. It stays visible through backoff and execution of that retry, including when `Push` starts it early. The first retry has `RetryAttempt` 1 and iteration `AttemptCount` 2 because the initial execution counts as the first attempt. Once the retry settles, its iteration retains the attempt count.
+
 Transient retry delay uses an initial delay and a backoff strategy. With exponential backoff, each retry waits longer than the previous retry up to `MaximumDelay`. Jitter adds a random delay between zero and the configured jitter value.
 
 ## Settings

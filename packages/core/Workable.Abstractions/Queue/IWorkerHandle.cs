@@ -3,6 +3,10 @@ using System.Diagnostics.CodeAnalysis;
 namespace Workable;
 /// <summary>
 /// Represents the immediate and eventual outcome of a queue request.
+/// Durable handles wait for local materialization. Commit a caller-owned transaction before
+/// waiting and bound the wait when another owner could claim the worker.
+/// Canceling a pending wait affects only that caller. Once the wait has been canceled,
+/// later publication or completion cannot replace its cancellation result.
 /// </summary>
 public interface IWorkerHandle
 {

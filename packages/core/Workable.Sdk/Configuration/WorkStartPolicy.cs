@@ -4,7 +4,7 @@ using Microsoft.Extensions.Logging;
 namespace Workable;
 
 /// <summary>
-/// Controls when accepted work starts and how long queue acceptance waits before returning.
+/// Controls automatic start and how long an in-memory enqueue waits. Durable enqueue returns at acceptance.
 /// </summary>
 public enum WorkStartPolicy
 {
@@ -19,12 +19,12 @@ public enum WorkStartPolicy
     StartAndReturnAfterAccepted,
 
     /// <summary>
-    /// Start the worker automatically and wait until it has actually started.
+    /// Start automatically. In-memory enqueue waits for start or an earlier completion.
     /// </summary>
     StartAndReturnAfterStarted,
 
     /// <summary>
-    /// Start the worker automatically and wait until it reaches terminal completion.
+    /// Start automatically. In-memory enqueue waits for a completion outcome.
     /// </summary>
     StartAndReturnAfterCompleted,
 }

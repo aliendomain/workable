@@ -1546,6 +1546,10 @@ public sealed class WorkflowExecutorsShould
     }
 
     [Theory]
+    [InlineData(false, "peer")]
+    [InlineData(true, "peer")]
+    [InlineData(true, "wrong-step")]
+    [InlineData(true, "wrong-graph")]
     [InlineData(false, "receipt")]
     [InlineData(true, "receipt")]
     [InlineData(false, "handle")]
@@ -1583,6 +1587,16 @@ public sealed class WorkflowExecutorsShould
                 Assert.True(run.RecordChildReceipt(new WorkflowChildReceipt(
                     workerId, "dispatch", "sample.dispatch", WorkerState.Completed, DateTimeOffset.UtcNow, [message], output)));
             }
+            else if (completionSource is "peer" or "wrong-step" or "wrong-graph")
+            {
+                store.SavedRun = run.ToPersistenceRecord("workflow-tests") with
+                {
+                    DefinitionFingerprint = completionSource == "wrong-graph" ? "changed" : run.DefinitionFingerprint,
+                    ChildReceipts = [new WorkflowChildReceipt(workerId,
+                        completionSource == "wrong-step" ? "other" : "dispatch",
+                        "sample.dispatch", WorkerState.Completed, DateTimeOffset.UtcNow, [message], output)],
+                };
+            }
             else if (completionSource == "handle")
             {
                 handleCompletion.SetResult(expectedHandleCompletion);
@@ -1611,9 +1625,10 @@ public sealed class WorkflowExecutorsShould
         var completion = await Assert.IsAssignableFrom<Task<WorkCompletion>>(
             wait.Invoke(executor, [run, session, workerId, CancellationToken.None, null])).WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal(completionSource == "active" ? WorkCompletionStatus.NotFound : WorkCompletionStatus.Completed, completion.Status);
+        var missing = completionSource is "active" or "wrong-step" or "wrong-graph";
+        Assert.Equal(missing ? WorkCompletionStatus.NotFound : WorkCompletionStatus.Completed, completion.Status);
         Assert.Equal(completionSource == "loop-snapshot" ? 1 : 2, durableReads);
-        if (completionSource == "active")
+        if (missing)
         {
             Assert.Null(completion.Output);
             Assert.Contains(completion.Messages, item => item.Code == "workable.workflow.child.not_found");
@@ -1621,7 +1636,13 @@ public sealed class WorkflowExecutorsShould
         else
         {
             Assert.Same(output, completion.Output);
-            if (completionSource == "receipt")
+            if (completionSource == "peer")
+            {
+                Assert.Null(completion.Worker);
+                Assert.Empty(run.GetChildReceipts());
+                Assert.Empty(store.Upserts);
+            }
+            else if (completionSource == "receipt")
             {
                 Assert.Null(completion.Worker);
                 Assert.Empty(completion.Messages);
@@ -1933,6 +1954,15 @@ public sealed class WorkflowExecutorsShould
         public List<WorkflowRunId> DeletedRunIds { get; } = [];
 
         public HashSet<WorkerId> MissingWorkerIds { get; } = [];
+
+        public WorkflowRunPersistenceRecord? SavedRun { get; set; }
+
+        public async IAsyncEnumerable<WorkflowRunPersistenceRecord> ListWorkflowRuns(
+            WorkflowPersistenceReadRequest request, [EnumeratorCancellation] CancellationToken token = default)
+        {
+            await Task.CompletedTask;
+            if (this.SavedRun is { } saved && request.RunId == saved.RunId) yield return saved;
+        }
 
         public Func<WorkerId, bool>? DurableWorkerExistsHandler { get; set; }
 

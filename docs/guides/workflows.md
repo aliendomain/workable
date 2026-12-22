@@ -213,7 +213,7 @@ A parallel section can contain direct `DispatchWork(...)` steps or named sequent
 
 `Branch(branchName, configure)` is available inside `RunParallel(...)`. Each branch has its own sequential workflow body, while sibling branches execute concurrently.
 
-Branch bodies use the full `IWorkflowBuilder` surface. They can dispatch work, use typed `DispatchEach(...)`, create nested parallel sections, and use branch-local joins. A join inside one branch waits only for outstanding child work in that branch; it does not wait for sibling branches.
+Branch bodies use the full `IWorkflowBuilder` surface. They can dispatch work, use typed `DispatchEach(...)`, create nested parallel sections, and use branch-local joins. A join inside one branch waits only for outstanding child work in that branch. If a sibling fails or suspends, it remains visible to the outer join and to workflow controls, regardless of branch declaration order.
 
 ```csharp
 workflow => workflow
@@ -235,7 +235,7 @@ workflow => workflow
 
 `Join(stepName)` waits for earlier dispatched child work to settle.
 
-If any outstanding child worker fails, pauses, or is interrupted, the join step completes as blocked. A canceled child also blocks unless its originating `DispatchEach(...)` step configures `Continue` or `CancelWorkflow`. When the blocked child was a failed worker and that worker is later restarted and completes successfully, Workable resumes the workflow automatically. When a completed child worker has already been purged, joins use the workflow's retained child completion receipt.
+If any outstanding child worker fails, pauses, or is interrupted, the join step completes as blocked. A canceled child also blocks unless its originating `DispatchEach(...)` step configures `Continue` or `CancelWorkflow`. Workable resumes a blocked join automatically when its last blocking child finishes successfully. When a completed child worker has already been purged, joins use the workflow's retained child completion receipt.
 
 ## Execution Semantics
 
@@ -245,12 +245,12 @@ Top-level workflow steps are processed in registration order.
 - a `DispatchEach(...)` step waits for its source-step outputs, expands the resolved array, and records the accepted child worker ids for the queued fan-out workers
 - a `RunParallel(...)` step executes direct child dispatches and named branch bodies concurrently, and records their accepted worker ids on the parallel step snapshot
 - a `Branch(...)` step executes its nested workflow steps in order while sibling branches continue independently
-- a `Join(...)` step waits for all outstanding previously dispatched child work to complete before later workflow steps continue
+- a `Join(...)` step waits for the outstanding child work in its scope before later steps in that scope continue
 - a durable workflow persists each dispatch or join transition before later recovery depends on it
 
 Workflow completion waits for accepted child work. `Join(...)` is the synchronization point inside the step graph.
 
-`Join(...)` waits for the outstanding child work that has been dispatched before that point in the workflow. After a join completes, the workflow continues with a new outstanding set.
+A top-level `Join(...)` waits for all previously dispatched work that remains outstanding across branches. A branch-local join starts a new outstanding set only within its own branch. The same rules apply when a durable run resumes on another host.
 
 ```csharp
 var workADefinition = WorkDefinition.Create("work.a");
@@ -273,7 +273,7 @@ In that workflow:
 - `j1` waits for `a`, `b`, and `c`
 - `j2` waits for `d`
 
-If a child worker completes as failed, paused, or interrupted, the workflow run completes as `Blocked`. Canceled `DispatchWork(...)` children also block. A canceled `DispatchEach(...)` child follows that step's configured cancellation behavior. An operator can issue `Start` for a blocked workflow; when the blocking cause is a final canceled child, the run blocks again because starting it does not replace that child outcome. A blocked run resumes automatically only when its outstanding failed child workers are restarted and later complete successfully.
+If a child worker completes as failed, paused, or interrupted, the workflow run completes as `Blocked`. Canceled `DispatchWork(...)` children also block. A canceled `DispatchEach(...)` child follows that step's configured cancellation behavior. An operator can issue `Start` for a blocked workflow; when the blocking cause is a final canceled child, the run blocks again because starting it does not replace that child outcome. Workable checks each waiting branch independently. For example, suppose the left branch joins two failed workers and the right branch waits for approval. Restarting just one worker leaves the left join blocked. When both retries succeed, the left branch continues even if the approval is still pending. A branch waiting to expand a `DispatchEach(...)` can likewise continue when its source is ready. The run can return to `Blocked` while the other branch waits. The outer join still requires both branches.
 
 Completed child workers and completed workflow runs have separate retention lifetimes. Workable records the child completion receipt on the workflow run before later cleanup depends on it, so worker retention can stay aggressive without breaking joins or workflow status views.
 
@@ -385,9 +385,23 @@ Stopping the process clears:
 - active non-durable workflow run state
 - historical non-durable workflow run snapshots
 
-Durable workflows persist run state and retained child completion receipts through `IWorkPersistenceStore`. On startup, Workable lists durable workflow runs for the same named system, rehydrates the runs that still have retained lifetime, resumes waiting joins or trailing child-work completion from the persisted step snapshots, and auto-resumes recovered blocked runs when their outstanding failed child workers have already been corrected successfully.
+Durable workflows persist run state and retained child completion receipts through `IWorkPersistenceStore`. On startup, Workable lists durable workflow runs for the same named system, rehydrates the runs that still have retained lifetime, resumes waiting joins or trailing child-work completion from the persisted step snapshots, and checks which blocked branches can resume using retained receipts and current worker state.
 
-Stopping a host cancels its local workflow handle. A child completion receipt written during shutdown preserves the workflow's recoverable status and outstanding join members. The next host can resume unfinished work. An operator's cancellation remains durable.
+If the process exits after a successful child receipt commits, recovery can clean up the matching queue row without running that child again. If it exits before the receipt commits, the same worker can execute again. Make external effects idempotent. SQL Server checks both the run revision and any new child receipt leases before accepting a snapshot. An incompatible write retires the stale local run and rolls back any uncommitted child enqueue. A caller still waiting on that host can receive `WorkflowPersistenceConflictException`.
+
+A `CompleteDurably` child saves its receipt in the business transaction. A join on a different host can advance as soon as that transaction commits. Every transactional `DispatchEach` source must pass the successful result to [transactional completion](configuration/queue-durability.md#transactional-workflow-results) before commit, including when the source and parent share a host. Workable rejects a workflow start if the registered store lacks transactional receipt support for a step that needs it.
+
+Canceling a workflow cancels **every unfinished child**, including retained failures, approvals, suspensions and retries. The `DispatchEach` canceled-child policy governs the opposite direction, when an individual child is canceled. Completed children keep their results. A remote host checks outstanding leases periodically, so the parent can reach `Canceled` before all owners finish cleanup. An unavailable owner can be replaced after lease expiry. Already running code must cooperate with its cancellation token. An external operation can still have taken effect. Keep its reconciliation record independently of the [worker lifecycle](configuration/worker-lifecycle.md).
+
+If a parent accepts cancellation while a remote transactional child is running, a receipt that committed first stays on the run. A later attempt to stage success gets `WorkflowPersistenceConflictException`. Roll back the transaction and let the exception propagate. Workable recognizes the cancellation of that exact dispatch and settles the child as canceled. A conflict with another graph, an unrelated worker or an earlier receipt does not supply this evidence.
+
+A completed run can disappear from storage once its last worker has been removed. When investigating delivery, inspect the run and its receipts before retention or check the business ledger. A query after queue cleanup alone cannot establish whether the receipt was saved.
+
+Different hosts can finish siblings of the same durable join. If both start from the same revision, Workable rereads the saved run and combines independent receipts when the workflow and dispatched children still match. The retry checks the original leases. A running join can use a saved receipt after a peer removes the worker's queue row. Losing the acknowledgment of a committed receipt can also be resolved by readback. These checks do not synchronize all hosts' in-memory views. A host with an old snapshot can still lose a competing control action.
+
+Parallel branches can also progress on different hosts. For example, one host may fan out a list while another still holds a sibling approval. A worker host that started before the parent existed can publish a result for its leased child against the saved dispatch. This does not give it control of the parent. If another result commits during fan-out, the dispatching host can keep the same staged worker IDs when the previous graph is unchanged. A host canceling a paused or blocked workflow checks its revision before withdrawing child approvals.
+
+Stopping a host cancels its local workflow handle. During graceful shutdown, Workable waits for in-progress child finalization before flushing queue deletions. If the last blocking child finishes during shutdown, the stopping host saves its receipt and leaves automatic resume to the next host. That host can use the saved output even after the child queue row is gone. An operator's cancellation remains durable.
 
 Accepted pause and cancel requests on durable workflows are stored on the persisted run snapshot. If a process recycles after the action is accepted but before the execution loop observes it, recovery reapplies the stored control request before workflow execution resumes.
 
@@ -404,7 +418,7 @@ Workflow runs use these public statuses:
 - `Failed`
 - `Canceled`
 
-`Paused` means the workflow accepted a pause request and stopped before dispatching later steps. `Blocked` can mean a child failed, paused or suspended, or a canceled `DispatchEach(...)` child used the `Block` policy. When a child requests a response, resolve the suspension on that child. The workflow waits for the same child to complete and then continues automatically without dispatching a replacement. Failed child workers that are restarted and later complete successfully cause the workflow to resume automatically. A canceled child is already final, so starting a workflow blocked by that cancellation does not make the child successful; an operator can leave the run blocked for inspection or cancel the workflow run.
+`Paused` means the workflow accepted a pause request and stopped before dispatching later steps. `Blocked` can mean a child failed, paused or suspended, or a canceled `DispatchEach(...)` child used the `Block` policy. When a child requests a response, resolve the suspension on that child. The workflow waits for the same child to complete and then continues automatically without dispatching a replacement. A successful retry can release a join once its other dependencies are satisfied. A canceled child is already final, so starting a workflow blocked by that cancellation does not make the child successful; an operator can leave the run blocked for inspection or cancel the workflow run.
 
 Workflow actions follow the workflow-run status:
 
@@ -412,7 +426,11 @@ Workflow actions follow the workflow-run status:
 - `Start` applies to `Paused` and `Blocked` runs
 - `Cancel` applies to `Running`, `Paused`, and `Blocked` runs
 
-If the persisted workflow definition fingerprint does not match the currently registered workflow definition, Workable marks the recovered run failed and deletes its persisted run snapshot instead of resuming it.
+If the last child succeeds while Workable is accepting a parent action, the order matters. An accepted `Cancel` leaves the run canceled. An accepted `Pause` leaves it paused until `Start`, which can finish the run without dispatching the child again. If Workable commits completion first, it rejects either action.
+
+At startup Workable compares the saved graph fingerprint with the registered durable workflow. A mismatch on an unfinished run fails it with `workable.workflow.definition_mismatch`. Completed, failed and canceled runs retain their original outcomes and steps until normal retention removes them.
+
+A host checks the persisted parent and dispatch before executing a claimed durable child, including on the first lease. With the built-in SQL Server provider, a batch read during recovery cannot by itself authorize execution. The host checks the current lease and parent again before invoking each initializer or executor. A committed cancellation request or canceled run blocks a new invocation at that check. A later cancellation or handoff can still race with code already authorized. Keep constructors free of business effects and use transactional completion or idempotency for those effects. A peer that started before a run was created can skip an incompatible child without changing the parent. If the parent is still active, a compatible host can claim the child after lease expiry. Once startup has failed the parent for a mismatch, rolling back the registration does not reopen it or run pending children. Their rows can remain in storage. Drain active runs before changing graphs. Application upgrades do not migrate in-flight graphs or reverse external effects.
 
 Non-durable workflows cannot dispatch child work whose effective queue configuration enables durable queueing.
 
@@ -439,7 +457,9 @@ Parallel child step nodes are reconstructed from the workflow definition and the
 workflow provenance. That keeps the detail view aligned with the authored workflow shape while still using the
 authoritative child worker state at read time.
 
-When a completed child worker has already been purged, the workflow views continue to show its resolved state from the retained child completion receipt.
+When a completed child worker has already been purged, the workflow views continue to show its resolved state from the retained child completion receipt. The implicit wait at the end of a workflow uses those receipts too, including after a failed sibling is restarted.
+
+A blocked join shows the children that still need attention. Workers that completed after a sibling blocked the join drop out of the join's child page. A child canceled under `Continue` also drops out of join pages and outstanding counts, including after recovery. Its dispatch still shows it as canceled. A child canceled under `Block` remains on the waiting join. A completed join has an empty child page. Select the dispatch, branch or parallel node to inspect the workers it launched. If a local join blocks, its enclosing branch and parallel nodes show `Blocked` and retain their child summaries.
 
 `currentStepName` and `currentStepStatus` identify the first active top-level workflow node in registration order. A parallel node can remain active while a later join node is also waiting on the same child workers.
 

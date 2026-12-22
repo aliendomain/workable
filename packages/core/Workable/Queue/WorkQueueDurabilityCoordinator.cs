@@ -14,7 +14,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
     WorkSystemIdempotencyDiagnosticsTracker idempotencyDiagnostics,
     Func<bool> isAcceptingWork,
     Func<CancellationToken> getSystemExecutionToken,
-    Func<WorkQueueDurabilityEntry, CancellationToken, Task> acceptPersistedEntry,
+    Func<IReadOnlyList<WorkQueueDurabilityEntry>, CancellationToken, Task> acceptPersistedEntries,
     Action<WorkerId> leaseLost,
     ILogger? logger = null,
     TimeSpan? readerPollInterval = null,
@@ -30,7 +30,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
     private readonly ConcurrentDictionary<WorkerId, WorkQueueDurabilityLease> leases = [];
     private readonly ConcurrentDictionary<WorkerId, byte> idempotencyReservations = [];
     private readonly ConcurrentDictionary<WorkerId, byte> retainedFailures = [];
-    private readonly ConcurrentDictionary<WorkerId, AcceptedWorkerWaiter> acceptedWorkerWaiters = [];
+    private readonly Dictionary<WorkerId, AcceptedWorkerWaiter> acceptedWorkerWaiters = [];
     private readonly WorkSystemDurabilityDiagnosticsTracker diagnostics = new(recentClaimSampleCapacity);
     private readonly Channel<WorkQueueDurabilityCleanupItem> cleanup = Channel.CreateUnbounded<WorkQueueDurabilityCleanupItem>(
         new UnboundedChannelOptions
@@ -60,7 +60,11 @@ internal sealed class WorkQueueDurabilityCoordinator(
         get
         {
             var now = DateTimeOffset.UtcNow;
-            var acceptedWaiterSnapshot = this.acceptedWorkerWaiters.Values.ToArray();
+            AcceptedWorkerWaiter[] acceptedWaiterSnapshot;
+            lock (this.acceptedWorkerWaiters)
+            {
+                acceptedWaiterSnapshot = this.acceptedWorkerWaiters.Values.ToArray();
+            }
             var oldestAcceptedWaiterAt = acceptedWaiterSnapshot.Length == 0
                 ? (DateTimeOffset?)null
                 : acceptedWaiterSnapshot.Min(waiter => waiter.CreatedAt);
@@ -294,7 +298,9 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
 
         this.leaseRenewalTask = Task.Run(() => this.RunLeaseRenewal(executionToken), CancellationToken.None);
-        this.cleanupTask = Task.Run(() => this.RunCleanup(CancellationToken.None), CancellationToken.None);
+        // Stop flushes this single-reader channel but leaves it open for late
+        // cleanup. Reuse its consumer when the same work system starts again.
+        this.cleanupTask ??= Task.Run(() => this.RunCleanup(CancellationToken.None), CancellationToken.None);
     }
 
     public async Task StopBackgroundTasks(CancellationToken cancellationToken)
@@ -324,9 +330,12 @@ internal sealed class WorkQueueDurabilityCoordinator(
 
     public void SignalAccepted(WorkerRecord worker)
     {
-        if (this.acceptedWorkerWaiters.TryRemove(worker.Id, out var accepted))
+        lock (this.acceptedWorkerWaiters)
         {
-            accepted.Waiter.TrySetResult(worker);
+            if (this.acceptedWorkerWaiters.Remove(worker.Id, out var accepted))
+            {
+                accepted.Waiter.TrySetResult(worker);
+            }
         }
     }
 
@@ -347,20 +356,21 @@ internal sealed class WorkQueueDurabilityCoordinator(
             return existing;
         }
 
-        var accepted = this.acceptedWorkerWaiters.GetOrAdd(
-            workerId,
-            _ => new AcceptedWorkerWaiter(
-                DateTimeOffset.UtcNow,
-                new TaskCompletionSource<WorkerRecord>(TaskCreationOptions.RunContinuationsAsynchronously)));
+        AcceptedWorkerWaiter accepted;
+        lock (this.acceptedWorkerWaiters)
+        {
+            if (!this.acceptedWorkerWaiters.TryGetValue(workerId, out accepted!))
+            {
+                accepted = new AcceptedWorkerWaiter();
+                this.acceptedWorkerWaiters.Add(workerId, accepted);
+            }
+            accepted.Callers++;
+        }
         this.SignalReader(workerId);
 
         if (getExisting(workerId) is { } materialized)
         {
-            if (this.TryRemoveAcceptedWaiter(workerId, accepted))
-            {
-                accepted.Waiter.TrySetResult(materialized);
-            }
-
+            this.SignalAccepted(materialized);
             return materialized;
         }
 
@@ -368,55 +378,65 @@ internal sealed class WorkQueueDurabilityCoordinator(
         {
             return await accepted.Waiter.Task.WaitAsync(cancellationToken);
         }
-        catch
+        catch (OperationCanceledException)
         {
-            if (accepted.Waiter.Task.IsCompleted)
+            // This caller's wait already canceled. Publication during cleanup must not
+            // replace that result or cause us to remove a later registration.
+            lock (this.acceptedWorkerWaiters)
             {
-                return await accepted.Waiter.Task;
+                if (!accepted.Waiter.Task.IsCompletedSuccessfully && --accepted.Callers == 0)
+                {
+                    this.acceptedWorkerWaiters.Remove(workerId);
+                }
             }
-
-            this.TryRemoveAcceptedWaiter(workerId, accepted);
             throw;
         }
     }
 
-    private bool TryRemoveAcceptedWaiter(
-        WorkerId workerId,
-        AcceptedWorkerWaiter waiter)
-        => ((ICollection<KeyValuePair<WorkerId, AcceptedWorkerWaiter>>)this.acceptedWorkerWaiters)
-            .Remove(new KeyValuePair<WorkerId, AcceptedWorkerWaiter>(workerId, waiter));
+    internal IEnumerable<WorkQueueDurabilityLease> ActiveLeases => this.leases.Select(pair => pair.Value);
 
     internal bool HasLease(WorkerId workerId) => this.leases.ContainsKey(workerId);
 
     public void TrackLease(WorkerId workerId, WorkQueueDurabilityLease lease)
         => this.leases[workerId] = lease;
 
-    public async Task CompleteDurably(
+    internal void ForgetClaims()
+    {
+        this.leases.Clear();
+        this.retainedFailures.Clear();
+    }
+
+    public async Task<WorkQueueDurabilityLease?> CompleteDurably(
         WorkerId workerId,
         IWorkQueueDurabilityTransaction transaction,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<Task>? stageWorkflowReceipt = null)
     {
         if (this.activeStore is null)
         {
             throw new InvalidOperationException("Durable completion requires a registered work persistence store.");
         }
 
-        if (!this.leases.ContainsKey(workerId) &&
-            !this.idempotencyReservations.ContainsKey(workerId) &&
-            !this.retainedFailures.ContainsKey(workerId))
+        if (!this.TryGetCleanupLease(workerId, out var lease) || (stageWorkflowReceipt is not null && lease is null))
         {
             throw new InvalidOperationException(
                 "Durable completion requires a persisted durable queue row or persistence-backed idempotency reservation for the worker.");
         }
 
-        this.leases.TryGetValue(workerId, out var lease);
         var request = new WorkQueueDurabilityCleanupRequest(workerId, lease);
         try
         {
             await this.activeStore.DeleteFinal([request], transaction, cancellationToken);
+            if (stageWorkflowReceipt is not null)
+            {
+                // The delete proved ownership and still holds its locks. A failure
+                // here must roll back both the business write and queue deletion.
+                await stageWorkflowReceipt();
+            }
             this.RemoveLeaseIfCurrent(lease);
             this.idempotencyReservations.TryRemove(workerId, out _);
             this.retainedFailures.TryRemove(workerId, out _);
+            return lease;
         }
         catch (WorkQueueDurabilityLeaseLostException exception)
         {
@@ -425,20 +445,48 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
     }
 
-    public void RetainFailed(
+    internal async Task<WorkExecutionResult?> ResolveWorkflowCompletion(WorkQueueDurabilityLease lease,
+        Func<Task<WorkExecutionResult?>> readCommitted)
+    {
+        try
+        {
+            var result = await readCommitted();
+            if (result is not null) return result;
+
+            // An absent receipt alone cannot authorize a retry. The original queue
+            // row and its unexpired lease must also have survived the rollback.
+            await this.activeStore!.RenewLeases([lease], this.leaseDuration, CancellationToken.None);
+            this.TrackLease(lease.WorkerId, lease);
+            return null;
+        }
+        catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
+        {
+            this.effectiveLogger.LogWarning(error,
+                "Could not confirm the transaction outcome or lease for workflow child {WorkerId}. Leaving recovery to the store.",
+                lease.WorkerId);
+            leaseLost(lease.WorkerId);
+            throw new WorkQueueDurabilityLeaseLostException(lease);
+        }
+    }
+
+    private bool TryGetCleanupLease(WorkerId workerId, out WorkQueueDurabilityLease? lease)
+        => this.leases.TryGetValue(workerId, out lease) ||
+            this.idempotencyReservations.ContainsKey(workerId) ||
+            (this.activeStore?.SupportsFailedWorkerRecovery == false && this.retainedFailures.ContainsKey(workerId));
+
+    public Task RetainFailed(
         WorkerId workerId,
         DateTimeOffset failedAt,
         IReadOnlyList<WorkMessage> messages)
     {
-        if (this.activeStore is null ||
-            !this.leases.ContainsKey(workerId) &&
-            !this.idempotencyReservations.ContainsKey(workerId) &&
-            !this.retainedFailures.ContainsKey(workerId))
+        if (this.activeStore is null || !this.TryGetCleanupLease(workerId, out var lease))
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        this.QueueCleanup(workerId, WorkQueueDurabilityCleanupKind.RetainFailed, failedAt, messages);
+        var retained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        this.QueueCleanup(workerId, lease, WorkQueueDurabilityCleanupKind.RetainFailed, failedAt, messages, retained);
+        return retained.Task;
     }
 
     public void TrackRetainedFailure(WorkerId workerId)
@@ -446,15 +494,12 @@ internal sealed class WorkQueueDurabilityCoordinator(
 
     public void DeleteFinal(WorkerId workerId)
     {
-        if (this.activeStore is null ||
-            !this.leases.ContainsKey(workerId) &&
-            !this.idempotencyReservations.ContainsKey(workerId) &&
-            !this.retainedFailures.ContainsKey(workerId))
+        if (this.activeStore is null || !this.TryGetCleanupLease(workerId, out var lease))
         {
             return;
         }
 
-        this.QueueCleanup(workerId, WorkQueueDurabilityCleanupKind.DeleteFinal);
+        this.QueueCleanup(workerId, lease, WorkQueueDurabilityCleanupKind.DeleteFinal);
     }
 
     private async Task RunApprovalRetention(IWorkLifecycleStore history, CancellationToken token)
@@ -549,12 +594,14 @@ internal sealed class WorkQueueDurabilityCoordinator(
 
     private void QueueCleanup(
         WorkerId workerId,
+        WorkQueueDurabilityLease? lease,
         WorkQueueDurabilityCleanupKind kind,
         DateTimeOffset? failedAt = null,
-        IReadOnlyList<WorkMessage>? messages = null)
+        IReadOnlyList<WorkMessage>? messages = null,
+        TaskCompletionSource? flushed = null)
     {
         this.diagnostics.TrackCleanupQueued(workerId);
-        var item = new WorkQueueDurabilityCleanupItem(workerId, kind, failedAt, messages);
+        var item = new WorkQueueDurabilityCleanupItem(workerId, kind, lease, failedAt, messages, flushed);
         if (!this.cleanup.Writer.TryWrite(item))
         {
             _ = Task.Run(async () =>
@@ -592,6 +639,10 @@ internal sealed class WorkQueueDurabilityCoordinator(
                 }
 
                 await this.ProcessCleanupBatch(pending, cancellationToken);
+                foreach (var item in pending)
+                {
+                    item.Flushed?.TrySetResult();
+                }
                 pending.Clear();
                 this.RecordCleanupSuccess();
                 foreach (var flushed in flushes)
@@ -663,15 +714,25 @@ internal sealed class WorkQueueDurabilityCoordinator(
         }
 
         var latestByWorker = new Dictionary<WorkerId, WorkQueueDurabilityCleanupItem>();
-        foreach (var item in pending.Where(item =>
-            item.Kind == WorkQueueDurabilityCleanupKind.DeleteFinal ||
-            !latestByWorker.ContainsKey(item.WorkerId)))
+        foreach (var item in pending)
         {
-            latestByWorker[item.WorkerId] = item;
+            // Never upgrade an old callback to the new owner's lease, or turn
+            // a lost lease into an unconditional cleanup. Check before coalescing.
+            if (!this.TryGetCleanupLease(item.WorkerId, out var current) ||
+                (current is not null && current != item.Lease))
+            {
+                continue;
+            }
+            if (item.Kind == WorkQueueDurabilityCleanupKind.DeleteFinal || !latestByWorker.ContainsKey(item.WorkerId))
+            {
+                // A legacy provider can release the lease on successful retention.
+                // Only an independently tracked reservation or retained row permits unleased cleanup.
+                latestByWorker[item.WorkerId] = current is null ? item with { Lease = null } : item;
+            }
         }
 
         var delete = CreateCleanupRequests(latestByWorker, WorkQueueDurabilityCleanupKind.DeleteFinal);
-        var retain = this.CreateFailureRequests(latestByWorker);
+        var retain = CreateFailureRequests(latestByWorker);
 
         await this.ProcessCleanupItems(
             delete,
@@ -702,7 +763,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
 
     }
 
-    private List<WorkQueueDurabilityCleanupRequest> CreateCleanupRequests(
+    private static List<WorkQueueDurabilityCleanupRequest> CreateCleanupRequests(
         Dictionary<WorkerId, WorkQueueDurabilityCleanupItem> items,
         WorkQueueDurabilityCleanupKind kind)
     {
@@ -714,14 +775,13 @@ internal sealed class WorkQueueDurabilityCoordinator(
                 continue;
             }
 
-            this.leases.TryGetValue(item.Key, out var lease);
-            requests.Add(new WorkQueueDurabilityCleanupRequest(item.Key, lease));
+            requests.Add(new WorkQueueDurabilityCleanupRequest(item.Key, item.Value.Lease));
         }
 
         return requests;
     }
 
-    private List<WorkQueueDurabilityFailureRequest> CreateFailureRequests(
+    private static List<WorkQueueDurabilityFailureRequest> CreateFailureRequests(
         Dictionary<WorkerId, WorkQueueDurabilityCleanupItem> items)
     {
         var requests = new List<WorkQueueDurabilityFailureRequest>();
@@ -733,10 +793,9 @@ internal sealed class WorkQueueDurabilityCoordinator(
                 continue;
             }
 
-            this.leases.TryGetValue(item.WorkerId, out var lease);
             requests.Add(new WorkQueueDurabilityFailureRequest(
                 item.WorkerId,
-                lease,
+                item.Lease,
                 failedAt,
                 item.Messages ?? []));
         }
@@ -948,10 +1007,7 @@ internal sealed class WorkQueueDurabilityCoordinator(
         var acceptanceStopwatch = Stopwatch.StartNew();
         try
         {
-            foreach (var entry in entries)
-            {
-                await acceptPersistedEntry(entry, cancellationToken);
-            }
+            if (entries.Count > 0) await acceptPersistedEntries(entries, cancellationToken);
         }
         finally
         {
@@ -1147,13 +1203,17 @@ internal sealed class WorkQueueDurabilityCoordinator(
     private sealed record WorkQueueDurabilityCleanupItem(
         WorkerId WorkerId,
         WorkQueueDurabilityCleanupKind Kind,
+        WorkQueueDurabilityLease? Lease = null,
         DateTimeOffset? FailedAt = null,
         IReadOnlyList<WorkMessage>? Messages = null,
         TaskCompletionSource? Flushed = null);
 
-    private sealed record AcceptedWorkerWaiter(
-        DateTimeOffset CreatedAt,
-        TaskCompletionSource<WorkerRecord> Waiter);
+    private sealed class AcceptedWorkerWaiter
+    {
+        public DateTimeOffset CreatedAt { get; } = DateTimeOffset.UtcNow;
+        public TaskCompletionSource<WorkerRecord> Waiter { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Callers { get; set; }
+    }
 
     private enum WorkQueueDurabilityCleanupKind
     {
