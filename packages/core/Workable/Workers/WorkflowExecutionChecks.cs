@@ -6,48 +6,38 @@ internal sealed class WorkflowExecutionChecks(
     IWorkflowClaimStore store, string systemName, CancellationToken lifetime)
 {
     private readonly Lock sync = new();
-    private List<Pending>? pending;
+    private Batch? pending;
 
-    public Task<WorkflowClaimObservation?> Read(WorkflowChildClaim claim, CancellationToken token)
+    private sealed class Batch
     {
-        var item = new Pending(claim);
-        lock (this.sync)
-        {
-            if (this.pending is null)
-            {
-                this.pending = [item];
-                _ = this.Flush();
-            }
-            else this.pending.Add(item);
-        }
-        return item.Completion.Task.WaitAsync(token);
+        internal List<WorkflowChildClaim> Claims { get; } = [];
+        internal Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>>? Observation { get; set; }
     }
 
-    private async Task Flush()
+    public async Task<WorkflowClaimObservation?> Read(WorkflowChildClaim claim, CancellationToken token)
     {
-        await Task.Delay(1).ConfigureAwait(false);
-        List<Pending> group;
+        Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>> read;
         lock (this.sync)
         {
-            group = this.pending!;
+            var batch = this.pending ??= new Batch();
+            batch.Claims.Add(claim);
+            read = batch.Observation ??= this.Flush(batch);
+        }
+
+        // Each caller can stop waiting independently. The shared read uses the
+        // system lifetime and propagates provider failures to every waiter.
+        var runs = await read.WaitAsync(token).ConfigureAwait(false);
+        return runs.GetValueOrDefault(claim.Lease.WorkerId);
+    }
+
+    private async Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>> Flush(Batch batch)
+    {
+        await Task.Delay(1).ConfigureAwait(false);
+        lock (this.sync)
+        {
             this.pending = null;
         }
 
-        try
-        {
-            var runs = await store.ReadWorkflowClaims(systemName, group.Select(p => p.Claim).ToArray(), lifetime);
-            foreach (var item in group)
-                item.Completion.TrySetResult(runs.GetValueOrDefault(item.Claim.Lease.WorkerId));
-        }
-        catch (Exception error)
-        {
-            foreach (var item in group) item.Completion.TrySetException(error);
-        }
-    }
-
-    private sealed record Pending(WorkflowChildClaim Claim)
-    {
-        public TaskCompletionSource<WorkflowClaimObservation?> Completion { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        return await store.ReadWorkflowClaims(systemName, batch.Claims, lifetime).ConfigureAwait(false);
     }
 }

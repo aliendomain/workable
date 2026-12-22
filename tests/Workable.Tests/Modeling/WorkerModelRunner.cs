@@ -64,7 +64,7 @@ internal sealed class WorkerModelRunner
                         Assert.Equal(waitCount, waitEvents.GetDiagnosticsSnapshot().AcceptedEventCount);
                     }
                 }
-                catch (Exception error)
+                catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
                 {
                     return new ModelFailure(i, commands[i], next, run.check, error);
                 }

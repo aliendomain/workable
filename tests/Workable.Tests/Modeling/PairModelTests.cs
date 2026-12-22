@@ -130,7 +130,7 @@ public sealed class PairModelTests
                 {
                     await run.Apply(system, configuration, model, moves[i]);
                 }
-                catch (Exception error)
+                catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
                 {
                     return new(i, $"{run.Check} (A {model[0].State}, B {model[1].State})", error);
                 }

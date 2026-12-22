@@ -549,16 +549,65 @@ public sealed class WorkerPersistenceCoordinatorShould
         if (batch.Timeout) Assert.Contains(logs.Entries, e => e.Exception is TimeoutException);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task IsolateCallerCancellationAndProviderFailuresFromTheNextClaimBatch(bool cancel)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        using var lifetime = new CancellationTokenSource();
+        using var caller = new CancellationTokenSource();
+        var store = new ClaimStore();
+        var observedToken = CancellationToken.None;
+        store.PendingRead = token =>
+        {
+            observedToken = token;
+            entered.TrySetResult();
+            return release.Task;
+        };
+        var checks = new WorkflowExecutionChecks(store, "races", lifetime.Token);
+        var claim = new WorkflowChildClaim(WorkflowRunId.New(), new(WorkerId.New(), "host", "first"));
+        var waiting = checks.Read(claim, caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(lifetime.Token, observedToken);
+        store.PendingRead = null;
+        store.Status = WorkflowRunStatus.Canceled;
+        var next = await checks.Read(claim, default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkflowRunStatus.Canceled, next!.Run.Status);
+        Assert.False(waiting.IsCompleted);
+        if (cancel)
+        {
+            caller.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.False(observedToken.IsCancellationRequested);
+            release.SetResult(new Dictionary<WorkerId, WorkflowClaimObservation>());
+        }
+        else
+        {
+            var failure = new InvalidOperationException("Provider rejected the batch.");
+            release.SetException(failure);
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(
+                () => waiting.WaitAsync(TimeSpan.FromSeconds(5))));
+        }
+
+        store.Status = WorkflowRunStatus.Running;
+        Assert.Equal(WorkflowRunStatus.Running, (await checks.Read(claim, default))!.Run.Status);
+    }
+
     private sealed class ClaimStore : ReservationStore, IWorkflowClaimStore
     {
         public WorkflowRunStatus Status { get; set; } = WorkflowRunStatus.Running;
         public bool Timeout { get; set; }
         public bool Omit { get; set; }
         public int Remaining { get; set; } = 60000;
+        public Func<CancellationToken, Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>>>? PendingRead { get; set; }
 
         public Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>> ReadWorkflowClaims(
             string systemName, IReadOnlyList<WorkflowChildClaim> claims, CancellationToken token)
         {
+            if (this.PendingRead is { } pending) return pending(token);
             if (this.Timeout) throw new TimeoutException();
             var rows = new Dictionary<WorkerId, WorkflowClaimObservation>();
             if (!this.Omit)

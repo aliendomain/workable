@@ -123,7 +123,7 @@ public sealed class WorkflowBlockerTests
                 }
                 Assert.True((await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(5))).IsCompletedSuccessfully);
             }
-            catch (Exception error)
+            catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
             {
                 throw new XunitException($"Repair order {order}: {error}");
             }

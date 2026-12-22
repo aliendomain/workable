@@ -326,7 +326,7 @@ internal sealed class WorkflowFaultSequence
                 }
             }
         }
-        catch (Exception error)
+        catch (Exception error) when (error is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
         {
             throw new XunitException($"{string.Join(" -> ", this.trace)}\nCalls: {string.Join(", ", this.calls.Keys.Order())}\n{error}");
         }

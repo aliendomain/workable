@@ -474,16 +474,14 @@ internal sealed class WorkflowPersistenceCoordinator(
 
                 if (!SameCheckpoint(local, saved))
                 {
-                    if (missing.Count != 0)
+                    // A different branch resumed while these children were
+                    // executing. Publish only their results, never our graph.
+                    if (missing.Count != 0 &&
+                        (local.Status != WorkflowRunStatus.Blocked || local.PendingControlAction is not null ||
+                         saved.Status != WorkflowRunStatus.Running ||
+                         !await this.PublishRemoteReceipts(saved, missing, local.ReceiptLeases)))
                     {
-                        // A different branch resumed while these children were
-                        // executing. Publish only their results, never our graph.
-                        if (local.Status != WorkflowRunStatus.Blocked || local.PendingControlAction is not null ||
-                            saved.Status != WorkflowRunStatus.Running ||
-                            !await this.PublishRemoteReceipts(saved, missing, local.ReceiptLeases))
-                        {
-                            throw;
-                        }
+                        throw;
                     }
 
                     // The peer owns the newer graph.

@@ -22,7 +22,7 @@ public sealed class WorkflowTopologyTests
             {
                 await Verify(graph, durable);
             }
-            catch (Exception error)
+            catch (Exception error) when (WorkerLifecycleExceptions.IsNonCritical(error))
             {
                 throw new XunitException($"Topology seed {seed}, durable={durable}: {graph}\n{error}");
             }

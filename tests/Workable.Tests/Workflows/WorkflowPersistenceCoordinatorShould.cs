@@ -746,6 +746,9 @@ public sealed class WorkflowPersistenceCoordinatorShould
     [InlineData("advanced-step")]
     [InlineData("no-sibling")]
     [InlineData("lost-history")]
+    [InlineData("local-control")]
+    [InlineData("peer-cancel")]
+    [InlineData("both-running")]
     public async Task NeverRebaseAReceiptOverIncompatibleProgress(string change)
     {
         var local = PendingSiblingReceipt();
@@ -757,6 +760,8 @@ public sealed class WorkflowPersistenceCoordinatorShould
         {
             "deleted" => saved with { RunId = WorkflowRunId.New() },
             "unchanged" => saved with { RunRevision = 7 },
+            "local-control" => saved with { Status = WorkflowRunStatus.Running },
+            "peer-cancel" or "both-running" => saved with { Status = WorkflowRunStatus.Running, PendingControlAction = "Cancel" },
             "canceling" => saved with { PendingControlAction = "Cancel" },
             "paused" => saved with { Status = WorkflowRunStatus.Paused },
             "definition" => saved with { DefinitionFingerprint = "changed" },
@@ -771,6 +776,8 @@ public sealed class WorkflowPersistenceCoordinatorShould
             "no-sibling" => saved with { ChildReceipts = [] },
             _ => saved,
         };
+        if (change == "local-control") local = local with { PendingControlAction = "Pause" };
+        if (change == "both-running") local = local with { Status = WorkflowRunStatus.Running };
         if (change == "lost-history")
         {
             local = local with { ChildReceipts = [receipt, other with { WorkerId = step.WorkerIds[2] }] };

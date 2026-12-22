@@ -74,6 +74,10 @@ public sealed partial class WorkableSqlServerPersistenceTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        // Release sessions for this database only. Other tests and connection
+        // fault relays have separate connection strings and lifetimes.
+        await using var database = new SqlConnection(this.ConnectionString);
+        SqlConnection.ClearPool(database);
         await using var connection = new SqlConnection(this.sqlServer.MasterConnectionString);
         await connection.OpenAsync();
         await DropDatabaseIfExists(connection, this.databaseName);
