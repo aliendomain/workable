@@ -1025,6 +1025,15 @@ internal sealed class WorkflowRuntime
                     return new WorkflowRunCompletion(current.Status, current, current.Messages);
                 }
 
+                // A peer can observe the durable cancel and remove the child
+                // before this host receives the acknowledgment. The join can
+                // then report a missing child. Follow the accepted cancellation
+                // path, including cancellation of any remaining siblings.
+                if (control.CancelRequested && completion.Status == WorkflowRunStatus.Failed)
+                {
+                    control.Token.ThrowIfCancellationRequested();
+                }
+
                 // The last child can finish while an operator holds this gate
                 // to persist control intent. A successful wait is still provisional.
                 var pauseAtCompletion = completion.IsCompletedSuccessfully && control.PauseRequested;

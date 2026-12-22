@@ -2088,7 +2088,9 @@ public sealed class WorkflowRuntimeInternalsShould
     [InlineData("Pause", true, WorkflowRunStatus.Paused)]
     [InlineData("Cancel", false, WorkflowRunStatus.Completed)]
     [InlineData("Pause", false, WorkflowRunStatus.Completed)]
-    public async Task SerializeParentActionWithLastChildSuccess(string actionName, bool controlFirst, WorkflowRunStatus expected)
+    [InlineData("Cancel", true, WorkflowRunStatus.Canceled, true)]
+    public async Task SerializeParentActionWithLastChildObservation(string actionName, bool controlFirst,
+        WorkflowRunStatus expected, bool remoteCleanup = false)
     {
         var action = Enum.Parse<WorkflowAction>(actionName);
         var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2130,7 +2132,7 @@ public sealed class WorkflowRuntimeInternalsShould
             {
                 request = runtime.Execute(run, action, context);
                 await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                finish.SetResult(success);
+                finish.SetResult(remoteCleanup ? null : success);
             }
             else
             {
@@ -2153,7 +2155,12 @@ public sealed class WorkflowRuntimeInternalsShould
 
         Assert.Equal(controlFirst, (await request).IsAccepted);
         await runtime.WaitForExecutions(default).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(expected, runtime.Get(run)!.Status);
+        if (remoteCleanup)
+        {
+            Assert.Null(runtime.Get(run));
+            Assert.Equal(run, Assert.Single(store.DeletedRuns));
+        }
+        else Assert.Equal(expected, runtime.Get(run)!.Status);
         Assert.Equal(expected, store.UpsertedRuns.Last().Status);
         Assert.Null(store.UpsertedRuns.Last().PendingControlAction);
         if (expected == WorkflowRunStatus.Paused)

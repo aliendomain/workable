@@ -33,7 +33,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         private int Count(string name) => Calls.AddOrUpdate(name, 1, (_, count) => count + 1);
 
         public ServiceProvider Host(string host, SqlTestTransport? wire = null) =>
-            test.ScheduleStore(WorkerState.Paused, wire?.ConnectionString)
+            test.ScheduleStore(WorkerState.Paused, wire?.ConnectionString, autoDeploy: false)
                 .AddSingleton<IWorkAuthorizationGroupProvider, OutageGroups>()
                 .AddWorkableSystem("races", builder =>
                 {
@@ -143,6 +143,9 @@ public sealed partial class WorkableSqlServerPersistenceTests
     public async Task MixedOutageRestoresBacklogWithoutRepeatingEffects(bool naturalExpiry)
     {
         await using var db = await this.OpenConnection();
+        // Run schema installation once on the direct setup connection.
+        // Only workload traffic belongs on the non-pooled fault relay.
+        await WorkableSqlServerSchema.Apply(this.ConnectionString, SchemaName);
         await Execute(db, ExecutionLedger + """
             CREATE TABLE dbo.Slots (WorkerId uniqueidentifier, Host varchar(20));
             CREATE TABLE dbo.ExternalEffects (WorkerId uniqueidentifier);

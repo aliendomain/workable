@@ -269,6 +269,8 @@ The core filters `RejectUnsupportedReceiptStoreBeforeCreatingTheRun`, `WorkflowC
 
 ## Follow-up 15. SQL connection loss and competing recovery
 
+When competing replacement hosts split ownership of the run and its children, normal retention can remove a completed run immediately. The transport test holds deletion while it verifies the stored revision, downstream results and the stale owner's outcome, then releases retention.
+
 [WorkflowTransportTests](../tests/extensions/sqlserver/Workable.SqlServer.Tests/WorkflowTransportTests.cs) starts a durable workflow through `IWorkflowCommandDispatcher` and runs its child on a peer. The [test relay](../tests/extensions/sqlserver/Workable.SqlServer.Tests/SqlTestTransport.cs) passes bytes between SqlClient and the isolated test database. Once completion has staged the charge, queue deletion and child receipt on a dedicated connection, the relay drops either the next request or the next reply and closes the connection. Both cuts must cause a real `SqlException` from `CommitAsync`. An independent connection checks the ledger, receipt and queue before allowing the executor to unwind.
 
 Use the SQL filter `WorkflowCommitConnectionLoss`. Nine cases cover these orderings.
@@ -440,6 +442,8 @@ The earlier 96-child ordinary samples ranged from 1.11 to 14.65 seconds. One add
 To repeat the interaction tests, run the SQL Server test project in Release with the filter `"FullyQualifiedName~IndependentProcessesPublishSiblingReceipts|FullyQualifiedName~CompletedRemoteReceiptsCanDisappear|FullyQualifiedName~WorkflowClaimDoesNotWait"` and detailed console logging.
 
 ## Follow-up 21. Cancel every unfinished child
+
+The multi-process pending-cancellation schedule holds acknowledgment of the committed request until remote children have left the queue and the joining host reads back the pending cancellation. The join can see a missing worker in that interval. The accepted cancellation must still settle as canceled, with the original committed effect intact and no occupied execution slots.
 
 Canceling the workflow ends the right to resume its unfinished children, including children that would normally need a reviewer, timer, manual restart or external reconciliation. Keep completed children completed. An external operation and a workflow child have separate outcomes. An operator may still need to reconcile the operation after the workflow stops.
 

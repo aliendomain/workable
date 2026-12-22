@@ -281,7 +281,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 var load = WorkDefinition.Create("load");
                 var send = WorkDefinition.Create("send");
                 b.AddWork(load, (_, _, _) => Task.FromResult(WorkExecutionResult.Success(
-                    WorkOutput.FromValue(Enumerable.Range(0, width).ToArray()))), c => c.QueueDurably());
+                    WorkOutput.FromValue(Enumerable.Range(0, width).ToArray()))), c => c.QueueDurably(fallbackPollingInterval: TimeSpan.FromSeconds(1)));
                 b.AddWork(send, (context, _, _) =>
                 {
                     calls.Enqueue((host, context.WorkerId));

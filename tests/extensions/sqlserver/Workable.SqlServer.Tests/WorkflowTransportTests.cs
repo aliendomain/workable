@@ -125,16 +125,22 @@ public sealed partial class WorkableSqlServerPersistenceTests
                     await WaitForWorkerState(SystemOf(peer), id, WorkerState.Interrupted);
                     Assert.Equal(1, calls);
                 }
+                // When a replacement owns the run but another host owns all
+                // its children, normal retention can delete the completed run
+                // immediately. Inspect SQL and release the stale owner first.
+                async Task VerifySettled()
+                {
+                    var settled = await ScheduleRow(Store(parent));
+                    gate.Release();
+                    var expected = order == RecoveryOrder.ReplacementsFirst && dropReply
+                        ? WorkerState.Completed : WorkerState.Interrupted;
+                    await WaitForWorkerState(SystemOf(peer), id, expected);
+                    Assert.Equal(1, calls);
+                    Assert.Equal(settled.RunRevision, (await ScheduleRow(Store(parent))).RunRevision);
+                    await AssertChargeCompleted(parent, db, id, output: true);
+                }
                 await this.RaceReplacementHosts(db, id, dropReply, row,
-                    order == RecoveryOrder.ReplacementClaimed ? ResolveWhileReclaimed : null);
-                var settled = await ScheduleRow(Store(parent));
-                gate.Release();
-                var expected = order == RecoveryOrder.ReplacementsFirst && dropReply
-                    ? WorkerState.Completed : WorkerState.Interrupted;
-                await WaitForWorkerState(SystemOf(peer), id, expected);
-                Assert.Equal(1, calls);
-                Assert.Equal(settled.RunRevision, (await ScheduleRow(Store(parent))).RunRevision);
-                await AssertChargeCompleted(parent, db, id, output: true);
+                    order == RecoveryOrder.ReplacementClaimed ? ResolveWhileReclaimed : null, VerifySettled);
                 return;
             }
             gate.Release();
@@ -160,7 +166,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
     }
 
     private async Task RaceReplacementHosts(SqlConnection db, WorkerId id, bool committed,
-        WorkflowRunPersistenceRecord pending, Func<Task>? duringReplacement)
+        WorkflowRunPersistenceRecord pending, Func<Task>? duringReplacement, Func<Task> verifySettled)
     {
         var executing = new ScheduleGate();
         var attempts = 0;
@@ -190,6 +196,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         recoveryWire.Offline = false;
 
         var hosts = new[] { a, b };
+        var purge = new ScheduleGate();
         var loaded = new[] { new ScheduleGate(), new ScheduleGate() };
         var claiming = new[] { new ScheduleGate(), new ScheduleGate() };
         var revisions = new long?[2];
@@ -197,6 +204,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         {
             var index = i;
             var store = Store(hosts[i]);
+            store.BeforePurge = id => id == pending.RunId ? purge.Hold() : Task.CompletedTask;
             store.OnRestore = row =>
             {
                 revisions[index] = row.RunRevision;
@@ -235,9 +243,11 @@ public sealed partial class WorkableSqlServerPersistenceTests
             var chargedBy = await Scalar<string>(db, "SELECT Host FROM dbo.Executions WHERE Step = 'charge';");
             if (committed) Assert.Equal("peer", chargedBy);
             else Assert.Contains(chargedBy, new[] { "a", "b" });
+            await verifySettled();
         }
         finally
         {
+            purge.Release();
             executing.Release();
             foreach (var gate in loaded.Concat(claiming)) gate.Release();
             await Task.WhenAll(hosts.Select(host => SystemOf(host).Stop()));

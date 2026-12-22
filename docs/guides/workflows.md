@@ -426,7 +426,7 @@ Workflow actions follow the workflow-run status:
 - `Start` applies to `Paused` and `Blocked` runs
 - `Cancel` applies to `Running`, `Paused`, and `Blocked` runs
 
-If the last child succeeds while Workable is accepting a parent action, the order matters. An accepted `Cancel` leaves the run canceled. An accepted `Pause` leaves it paused until `Start`, which can finish the run without dispatching the child again. If Workable commits completion first, it rejects either action.
+If the last child succeeds while Workable is accepting a parent action, the order matters. An accepted `Cancel` leaves the run canceled, even if a remote peer removes its canceled child before the parent receives acknowledgment. An accepted `Pause` leaves it paused until `Start`, which can finish the run without dispatching the child again. If Workable commits completion first, it rejects either action.
 
 A child on another host can finish after Workable accepts a pause and before the parent stores its paused state. The parent can incorporate new receipts while settling that same pause if the saved graph, dispatch identities and pause request still match. On resume, downstream steps can use those results even after worker cleanup.
 

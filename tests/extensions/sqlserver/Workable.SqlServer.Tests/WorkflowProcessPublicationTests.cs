@@ -253,6 +253,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         var peers = new List<PublicationProcess>();
         var watch = new Stopwatch();
         var pending = new ScheduleGate();
+        var observedCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<WorkflowCommandResult>? cancel = null;
         Task<int> QueueSize() => Scalar<int>(db, "SELECT COUNT(*) FROM workable.WorkQueueEntries;");
         Task<int> Effects() => Scalar<int>(db, "SELECT COUNT(*) FROM dbo.Publication;");
@@ -335,6 +336,11 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 {
                     await pending.Entered;
                     Assert.Equal("Cancel", (await ScheduleRow(store)).PendingControlAction);
+                    store.AfterScopedRead = row =>
+                    {
+                        if (row.PendingControlAction == "Cancel") observedCleanup.TrySetResult();
+                        return Task.CompletedTask;
+                    };
                 }
                 else
                 {
@@ -364,6 +370,10 @@ public sealed partial class WorkableSqlServerPersistenceTests
             this.output.WriteLine($"worker states after {watch.Elapsed.TotalMilliseconds:F2}ms, {string.Join(" | ", results)}");
             if (mode == "pending")
             {
+                // Let the parent observe remote cleanup while its accepted
+                // cancellation is still waiting for acknowledgment.
+                await TestEventually.Until(async () => await QueueSize() == 0);
+                await observedCleanup.Task.WaitAsync(TimeSpan.FromSeconds(5));
                 pending.Release();
                 Assert.True((await cancel!).IsSuccess);
             }
