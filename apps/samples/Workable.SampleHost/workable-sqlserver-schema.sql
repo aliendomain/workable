@@ -71,6 +71,7 @@ BEGIN
     CREATE TABLE [workable].[WorkflowRuns]
     (
         RunId uniqueidentifier NOT NULL CONSTRAINT PK_WorkableWorkflowRuns PRIMARY KEY,
+        RunRevision bigint NOT NULL CONSTRAINT DF_WorkableWorkflowRuns_RunRevision DEFAULT (1),
         PersistenceScope nvarchar(450) NOT NULL,
         WorkSystemName nvarchar(256) NULL,
         DefinitionId uniqueidentifier NOT NULL,
@@ -548,6 +549,14 @@ END
 GO
 
 IF OBJECT_ID(N'workable.WorkflowRuns', N'U') IS NOT NULL
+   AND COL_LENGTH(N'workable.WorkflowRuns', N'RunRevision') IS NULL
+BEGIN
+    ALTER TABLE [workable].[WorkflowRuns]
+        ADD RunRevision bigint NOT NULL CONSTRAINT DF_WorkableWorkflowRuns_RunRevision DEFAULT (1);
+END
+GO
+
+IF OBJECT_ID(N'workable.WorkflowRuns', N'U') IS NOT NULL
    AND COL_LENGTH(N'workable.WorkflowRuns', N'WorkSystemId') IS NOT NULL
 BEGIN
     ALTER TABLE [workable].[WorkflowRuns]
@@ -781,7 +790,7 @@ WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Comp
 GO
 
 MERGE [workable].[SchemaVersion] WITH (HOLDLOCK) AS target
-USING (SELECT N'WorkflowPersistence' AS Component, 4 AS Version) AS source
+USING (SELECT N'WorkflowPersistence' AS Component, 5 AS Version) AS source
 ON target.Component = source.Component
 WHEN MATCHED THEN UPDATE SET Version = source.Version, UpdatedAt = SYSDATETIMEOFFSET()
 WHEN NOT MATCHED THEN INSERT (Component, Version, UpdatedAt) VALUES (source.Component, source.Version, SYSDATETIMEOFFSET());

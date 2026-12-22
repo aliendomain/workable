@@ -101,9 +101,23 @@ The SQL integration tests create and drop temporary databases on the target inst
 
 The SQL Server durable queue writes accepted durable workers to the configured schema before returning from enqueue. Without a caller transaction, the integration commits its own insert before returning. With `WorkerOptions.WithSqlServerQueueDurabilityTransaction(connection, transaction)`, the insert participates in the caller's transaction and the queue reader cannot claim the work until that transaction commits. This caller-owned enqueue transaction path requires `QueueDurably()`; persistence-backed idempotency without durable queueing rejects queue requests that supply the queue durability transaction option.
 
-Durable workflows use the same SQL Server store for workflow-run snapshots. Workable initializes workflow persistence support only when a system has durable workflow definitions, persists durable workflow runs in `workable.WorkflowRuns`, scopes recovery by the configured Workable system name, persists accepted workflow pause and cancel requests on that run snapshot, persists retained child completion receipts in `ChildReceiptsJson`, materializes durable workflow runs for the same persistence scope during system startup, auto-resumes recovered blocked runs when their outstanding failed child workers have already completed successfully, batches outstanding-child existence checks into one set-based query, and uses one SQL transaction to advance the workflow-run snapshot and enqueue durable child workers at each durable dispatch boundary.
+Durable workflows use the same SQL Server store for workflow-run snapshots. Workable initializes workflow persistence support only when a system has durable workflow definitions, persists durable workflow runs in `workable.WorkflowRuns`, scopes recovery by the configured Workable system name, persists accepted workflow pause and cancel requests on that run snapshot, persists retained child completion receipts in `ChildReceiptsJson`, materializes durable workflow runs for the same persistence scope during system startup, resumes ready branches of recovered blocked workflows even while a sibling still needs attention, batches outstanding-child existence checks into one set-based query, and uses one SQL transaction to advance the workflow-run snapshot and enqueue durable child workers at each durable dispatch boundary.
 
-Persistence-backed concurrency is enforced during durable queue claiming. A running executor retains its slot through pause cleanup. After lease expiry, another owner can claim a saved pause, suspension or terminal cleanup without reserving an execution slot. This allows approval expiry to proceed even at the concurrency limit. The owner must still reserve capacity before resuming execution. See [worker recovery](../../../docs/guides/configuration/worker-lifecycle.md).
+Workflow schema version 5 adds `WorkflowRuns.RunRevision`. The ordered upgrade from version 4 sets existing runs to revision 1. Apply the schema before starting updated hosts if automatic deployment is disabled. Stop older writers before enabling competing recovery because they do not check revisions. SQL Server rejects a stale revision or an expired or replaced child lease in the same transaction that saves the run. If a host dies after saving a successful receipt, the replacement cleans up the matching queue row without replaying that work. Execution before the receipt commit remains at least once.
+
+Upgrading the database schema leaves application compatibility checks in place. A worker with incompatible saved lifecycle settings or a workflow child with an incompatible parent stays in the queue without renewal by that host. For a rejected ready claim with persistent concurrency, a separate SQL update clears only that worker's execution reservation under the matching unexpired lease. The next claim can use the freed capacity. The lease and checkpoint stay intact. If the update fails, lease expiry still releases capacity. The provider groups durable child claims by parent and rechecks the saved dispatch, receipt and unexpired lease at invocation. Concurrent invocations from the same claim batch may share a fresh read. A single child also pays for the final check. No extra table, lease extension or configuration is required. Drain affected work before changing registrations. See [changing application versions](../../../docs/guides/configuration/worker-lifecycle.md#changing-application-versions) and [workflow recovery](../../../docs/guides/workflows.md).
+
+When hosts finish different children at the same revision, Workable reads the affected run by scope and ID. It can combine compatible sibling results and retry with the original leases. Receipt publication seeks the submitted queue keys and holds their update locks through the parent write. An unrelated sibling being cleaned up does not need to participate in this lease check. If a peer already advanced the parent after a confirmed receipt, the earlier owner can finish queue cleanup without overwriting the parent. A peer that started before the parent existed can publish a leased result against its saved dispatch. When an independent receipt arrives during fan-out, the dispatch transaction reads the current revision on its own connection and can save the existing staged IDs with that receipt. These operations use the version 5 workflow table.
+
+SQL Server orders child approvals, rejections, expirations and resolutions against parent cancellation by locking the leased queue row before the workflow row. A cancellation already stored on the parent blocks the decision. A pending approval can still be withdrawn. A replacement can finish cancellation of unfinished children, including retained failures and suspended workers. Existing approval history keeps its configured retention. No schema upgrade is required for these checks.
+
+If a remote parent accepts cancellation before a transactional child stages success, roll back the transaction and propagate the conflict. The runtime can then settle the affected child as canceled. A committed result remains visible until normal retention. See [transactional workflow results](../../../docs/guides/configuration/queue-durability.md#transactional-workflow-results) for recovery after owner loss.
+
+During graceful shutdown, Workable waits for in-progress workflow child receipt writes before flushing queue deletions. When the last blocking child completes during shutdown, the next host can resume the workflow from its saved output without requiring the original queue row.
+
+Claims received too late to join the shutdown interruption snapshot stay recoverable. Restarting the same instance does not renew abandoned leases. Allow time for the old lease to expire and a reader to reclaim the worker. See [stopping and restarting a durable system](../../../docs/guides/configuration/worker-lifecycle.md#stopping-and-restarting-a-durable-system).
+
+SQL Server enforces capacity during claim for automatically started work. An unstarted `DoNotStart()` worker can be claimed for control and reserves capacity only on explicit start. Restarting a failed worker waits for pending failure retention before reserving a new slot. A running executor retains its slot through pause cleanup. After lease expiry, another owner can claim a saved pause, suspension or terminal cleanup without reserving an execution slot. This allows approval expiry to proceed even at the concurrency limit. The owner must still reserve capacity before resuming execution. See [worker recovery](../../../docs/guides/configuration/worker-lifecycle.md).
 
 Configure persistent coordination with `CoordinatePersistently()`, enable durable queueing, and use `WhileExecuting` blocking with `DeferStart` limit behavior when multiple runtimes share the same SQL Server queue.
 
@@ -153,6 +167,18 @@ return WorkExecutionResult.Success();
 
 `CompleteDurablyWithSqlServerTransaction` deletes Workable's durable row using the same lease-fenced transaction. If executor code returns a successful result without calling durable completion, Workable fails the execution instead of marking the worker completed. If the transaction rolls back, the business writes and Workable's durable completion roll back together.
 
+For durable workflow children, the same SQL transaction saves the parent receipt. Pass the successful result before committing if the workflow uses output or messages.
+
+```csharp
+var result = WorkExecutionResult.Success(WorkOutput.FromValue(new[] { orderId }));
+await context.CompleteDurablyWithSqlServerTransaction(
+    connection, transaction, result, cancellationToken);
+await transaction.CommitAsync(cancellationToken);
+return result;
+```
+
+Roll back on error. **Every transactional `DispatchEach` source must use this overload.** Each consuming selector must resolve to an array before Workable deletes the queue entry. The SQL Server store implements `ITransactionalWorkflowReceiptStore` using the version 5 workflow table. The runtime reads back the saved result before resolving an ambiguous execution outcome. See [transactional workflow results](../../../docs/guides/configuration/queue-durability.md#transactional-workflow-results) for migration and recovery details.
+
 Completion cleanup is intentional:
 
 - `Completed` and explicit API `Canceled` workers delete their durable row.
@@ -163,7 +189,7 @@ Durable workflow-run cleanup is separate from durable worker-row cleanup. Durabl
 
 Executor code can tell interruption from explicit cancellation by checking `IWorkExecutionContext.IsInterrupted` when the execution `CancellationToken` is canceled. `IWorkExecutionContext.InterruptionReason` distinguishes shutdown interruption from a lost durable queue lease.
 
-SQL Server treats `LeaseId` as a fencing token. Lease renewal, failed-row retention, and final cleanup all require the current lease id for queue-backed work. If renewal or cleanup affects no rows, the integration reports a lost lease and Workable interrupts the local worker with `WorkInterruptionReason.LeaseLost` instead of letting stale execution finalize a row claimed by another runtime.
+SQL Server requires a matching `LeaseId` and an unexpired lease for renewal, failed-row retention and final cleanup of leased queue entries. This includes cleanup within a caller-owned transaction. At expiry a peer can immediately take the execution slot. A late owner cannot renew or finalize the expired row, even before its replacement claims it. The provider reports lost leases to Workable, which interrupts the affected local workers with `WorkInterruptionReason.LeaseLost`.
 
 ## SQL command compilation and reader behavior
 

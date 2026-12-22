@@ -165,6 +165,53 @@ public sealed class WorkflowRunStateShould
         Assert.Equal([fourth], run.GetOutstandingWorkerIds());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PageOnlyUnresolvedChildrenInTheSelectedJoinScope(bool restore)
+    {
+        var workflow = CreateWorkflow(WorkflowDefinition.Create("scope"),
+            Dispatch("outside", "work"),
+            new ParallelWorkflowStepDefinition("group",
+            [
+                new BranchWorkflowStepDefinition("left",
+                [
+                    Dispatch("previous", "work"),
+                    new JoinWorkflowStepDefinition("first"),
+                    Dispatch("local", "work"),
+                    new JoinWorkflowStepDefinition("second"),
+                ]),
+                new BranchWorkflowStepDefinition("right",
+                [
+                    Dispatch("sibling", "work"),
+                    new JoinWorkflowStepDefinition("third"),
+                ]),
+            ]),
+            new JoinWorkflowStepDefinition("outer"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var outside = WorkerId.New();
+        var local = WorkerId.New();
+        var sibling = WorkerId.New();
+        run.MarkStepCompleted("outside", [outside]);
+        run.MarkStepCompleted("previous", [WorkerId.New()]);
+        run.MarkStepCompleted("first");
+        run.MarkStepCompleted("local", [local]);
+        run.MarkStepCompleted("sibling", [sibling]);
+        if (restore)
+        {
+            run = WorkflowRunState.Rehydrate(workflow, run.ToPersistenceRecord("graphs"));
+        }
+
+        var readable = new HashSet<string> { "outside", "previous", "local", "sibling" };
+        Assert.Equal([local], run.GetStepWorkerIdsPage("second", readable, 0, 10).WorkerIds);
+        Assert.Equal([sibling], run.GetStepWorkerIdsPage("third", readable, 0, 10).WorkerIds);
+        Assert.Empty(run.GetStepWorkerIdsPage("first", readable, 0, 10).WorkerIds);
+        readable.Remove("previous");
+        var page = run.GetStepWorkerIdsPage("outer", readable, 1, 1);
+        Assert.Equal(3, page.TotalCount);
+        Assert.Equal([local], page.WorkerIds);
+    }
+
     [Fact]
     public void KeepCompositeChildReadabilityIndexSynchronizedWithStepWorkers()
     {

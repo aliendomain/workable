@@ -31,7 +31,7 @@ internal sealed class WorkerProgress(WorkerRecord worker, CancellationToken exec
     {
         this.CheckAccess(checkpoint is not null);
         var policy = worker.Configuration.Lifecycle;
-        var now = DateTimeOffset.UtcNow;
+        var now = worker.DeadlineClock.GetUtcNow();
         if (!policy.Suspensions || string.IsNullOrWhiteSpace(details) || details.Length > 4096 || expiresAt <= now)
         {
             throw new InvalidOperationException("Enable suspensions and specify 1 to 4096 characters with a future expiry.");

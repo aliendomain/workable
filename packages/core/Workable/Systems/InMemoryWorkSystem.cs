@@ -207,6 +207,8 @@ internal sealed class InMemoryWorkSystem :
             this.logger,
             delegatedQueue: this.queue,
             delegatedWorkers: this.workers);
+        this.workers.SetWorkflowReceiptWriter(this.workflowRuntime.PrepareWorkflowReceipt);
+        this.workers.SetWorkflowClaimInspector(this.workflowRuntime.InspectChildClaim);
         this.workers.SetWorkflowChildFinalizationObserver(this.workflowRuntime.ObserveFinalWorkflowChild);
         this.workers.SetWorkflowChildFinalizationRetryGuard(this.workflowRuntime.ShouldRetryWorkflowChildFinalization);
         this.workers.SetWorkflowChildRetentionGuard(this.workflowRuntime.ShouldKeepWorkflowChildWorker);

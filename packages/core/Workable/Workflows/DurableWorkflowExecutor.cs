@@ -342,7 +342,7 @@ internal sealed class DurableWorkflowExecutor(
         var childCompletions = await Task.WhenAll(childTasks);
         foreach (var completion in childCompletions.Where(static completion => completion is not null))
         {
-            if (completion!.Status != WorkflowRunStatus.Canceled)
+            if (completion!.Status == WorkflowRunStatus.Failed)
             {
                 run.FailStep(step.Name, completion.Messages);
                 await this.UpsertRun(run, persistenceGate, CancellationToken.None);
@@ -388,7 +388,7 @@ internal sealed class DurableWorkflowExecutor(
                 cancellationToken);
             if (completion is not null)
             {
-                if (completion.Status != WorkflowRunStatus.Canceled)
+                if (completion.Status == WorkflowRunStatus.Failed)
                 {
                     run.FailStep(step.Name, completion.Messages);
                     await this.UpsertRun(run, persistenceGate, CancellationToken.None);
@@ -705,8 +705,11 @@ internal sealed class DurableWorkflowExecutor(
 
                 run.RemoveStepWorkerId(joinStepName, completed.WorkerId);
                 var remainingAfterCompletion = remaining - 1;
+                // Reading a remote receipt alone does not transfer write ownership.
+                // The local child's checkpoint will reconcile the sibling before advancing.
                 if (remainingAfterCompletion > 0 &&
-                    (remainingAfterCompletion & (remainingAfterCompletion - 1)) == 0)
+                    (remainingAfterCompletion & (remainingAfterCompletion - 1)) == 0 &&
+                    (!durableWorkerExistence.WasMissing(completed.WorkerId) || run.TryGetChildReceipt(completed.WorkerId, out _)))
                 {
                     await this.UpsertRun(run, persistenceGate, CancellationToken.None);
                 }
@@ -780,6 +783,24 @@ internal sealed class DurableWorkflowExecutor(
         CancellationToken cancellationToken,
         Func<WorkerId, CancellationToken, Task<bool>>? durableWorkerExists = null)
     {
+        var result = await this.ObserveChildCompletion(run, session, workerId, cancellationToken, durableWorkerExists);
+        // Polling can see Completed while the worker is still persisting its
+        // receipt. Wait for local finalization before checkpointing the join.
+        if (result.Status == WorkCompletionStatus.Completed && delegatedWorkers is not null)
+        {
+            await delegatedWorkers.WaitForSuccessfulFinalization(workerId, cancellationToken);
+        }
+
+        return result;
+    }
+
+    private async Task<WorkCompletion> ObserveChildCompletion(
+        WorkflowRunState run,
+        IWorkSystemSession session,
+        WorkerId workerId,
+        CancellationToken cancellationToken,
+        Func<WorkerId, CancellationToken, Task<bool>>? durableWorkerExists)
+    {
         if (run.TryGetChildReceipt(workerId, out var receipt))
         {
             return WorkflowExecutionSupport.FromReceipt(receipt);
@@ -803,9 +824,9 @@ internal sealed class DurableWorkflowExecutor(
 
         if (!await WorkerExists(workerId, durableWorkerExists, cancellationToken))
         {
-            if (run.TryGetChildReceipt(workerId, out receipt))
+            if (await ReceiptAfterCleanup(run, workerId, cancellationToken) is { } saved)
             {
-                return WorkflowExecutionSupport.FromReceipt(receipt);
+                return WorkflowExecutionSupport.FromReceipt(saved);
             }
 
             return new WorkCompletion(
@@ -853,9 +874,9 @@ internal sealed class DurableWorkflowExecutor(
 
             if (!await WorkerExists(workerId, durableWorkerExists, cancellationToken))
             {
-                if (run.TryGetChildReceipt(workerId, out receipt))
+                if (await ReceiptAfterCleanup(run, workerId, cancellationToken) is { } saved)
                 {
-                    return WorkflowExecutionSupport.FromReceipt(receipt);
+                    return WorkflowExecutionSupport.FromReceipt(saved);
                 }
 
                 if (handleCompletion.IsCompleted)
@@ -889,6 +910,26 @@ internal sealed class DurableWorkflowExecutor(
                         "workflow.execution")]);
             }
         }
+    }
+
+    private async Task<WorkflowChildReceipt?> ReceiptAfterCleanup(
+        WorkflowRunState run, WorkerId workerId, CancellationToken cancellationToken)
+    {
+        if (run.TryGetChildReceipt(workerId, out var local))
+        {
+            return local;
+        }
+
+        // A peer can commit the receipt and delete its queue row between polls.
+        var saved = await persistence.ReadRun(run.Id, cancellationToken);
+        if (saved is null || saved.DefinitionName != run.DefinitionName ||
+            saved.DefinitionFingerprint != run.DefinitionFingerprint)
+        {
+            return null;
+        }
+
+        return saved.ChildReceipts.FirstOrDefault(r => r.WorkerId == workerId &&
+            run.StepContainsWorker(r.StepName, workerId));
     }
 
     private Task<bool> WorkerExists(
@@ -971,6 +1012,15 @@ internal sealed class DurableWorkflowExecutor(
         private readonly CancellationTokenSource cancellation = new();
         private readonly Dictionary<WorkerId, List<TaskCompletionSource<bool>>> pending = [];
         private readonly Task pump;
+        private readonly HashSet<WorkerId> missing = [];
+
+        public bool WasMissing(WorkerId id)
+        {
+            lock (this.sync)
+            {
+                return this.missing.Contains(id);
+            }
+        }
 
         public DurableWorkerExistenceBatcher(
             WorkflowPersistenceCoordinator persistence,
@@ -1048,6 +1098,13 @@ internal sealed class DurableWorkflowExecutor(
                         foreach (var item in batch)
                         {
                             var workerExists = existing.Contains(item.Key);
+                            if (!workerExists)
+                            {
+                                lock (this.sync)
+                                {
+                                    this.missing.Add(item.Key);
+                                }
+                            }
                             foreach (var completion in item.Value)
                             {
                                 completion.TrySetResult(workerExists);

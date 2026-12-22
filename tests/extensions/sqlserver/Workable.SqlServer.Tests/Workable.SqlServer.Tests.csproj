@@ -5,6 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <!-- The crash tests start this assembly directly as an isolated Workable host. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -28,6 +30,10 @@
 
   <ItemGroup>
     <Compile Include="..\..\..\..\tests\Workable.Tests\TestSupport\TestEventually.cs" Link="TestSupport\TestEventually.cs" />
+    <Compile Include="..\..\..\..\tests\Workable.Tests\Modeling\WorkflowTopology.cs" Link="Modeling\WorkflowTopology.cs" />
+    <Compile Include="..\..\..\..\tests\Workable.Tests\Modeling\WorkflowBlockers.cs" Link="Modeling\WorkflowBlockers.cs" />
+    <Compile Include="..\..\..\..\tests\Workable.Tests\Modeling\ScheduleGate.cs" Link="Modeling\ScheduleGate.cs" />
+    <Compile Include="..\..\..\..\tests\Workable.Tests\Modeling\WorkflowFaultSequence.cs" Link="Modeling\WorkflowFaultSequence.cs" />
   </ItemGroup>
 
   <ItemGroup>

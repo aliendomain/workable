@@ -465,6 +465,36 @@ public sealed partial class DurableQueueTests
         await system.Stop();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UpgradeChecksCompatibilityBeforeAcceptingLegacyWorkOrFinishingAPause(bool legacyProvider)
+    {
+        var configuration = WorkConfigurationComposer.Apply(WorkDefinition.Create("upgrade"), null,
+            c =>
+            {
+                c.QueueDurably();
+                if (legacyProvider) c.RequireApproval();
+                else c.EnableCheckpoints();
+            }).Configuration;
+        var id = WorkerId.New();
+        var lease = new WorkQueueDurabilityLease(id, "host", "lease");
+        var record = new WorkerRecord(id,
+            new RegisteredWork(WorkDefinition.Create("upgrade", configuration: configuration), _ => throw new InvalidOperationException(), []),
+            WorkInput.Empty, WorkerOptions.Default, legacyProvider ? configuration with { Lifecycle = new WorkLifecycleConfiguration() } : configuration,
+            Identity("maker"), WorkerState.Queued, false, [], DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        var store = new InMemoryDurableQueueStore();
+        var saved = new WorkRecovery(1, State: WorkerState.Pausing, Configuration: new WorkerReconfiguration(
+            Recurrence: WorkRecurrenceConfiguration.Every(TimeSpan.FromMinutes(5))));
+        store.Recovery[id] = saved;
+
+        await Assert.ThrowsAsync<WorkerRecoveryIncompatibleException>(() =>
+            record.Recover(legacyProvider ? null : store, lease, default));
+
+        Assert.Equal(WorkerState.Queued, record.State);
+        if (!legacyProvider) Assert.Equal(saved, store.Recovery[id]);
+    }
+
     [Fact]
     public async Task LifecycleRefusesMismatchedSchemasAndMissingProgressProviders()
     {
@@ -481,14 +511,14 @@ public sealed partial class DurableQueueTests
             WorkInput.Empty, WorkerOptions.Default, config, Identity("maker"), WorkerState.Queued,
             false, [], DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
         var record = Create(configuration);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => record.Recover(null, lease, default));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => record.Recover(store, lease, default, new WorkRecovery(1, Version: 1)));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Create(WorkConfiguration.Default).Recover(store, lease, default));
+        await Assert.ThrowsAsync<WorkerRecoveryIncompatibleException>(() => record.Recover(null, lease, default));
+        await Assert.ThrowsAsync<WorkerRecoveryIncompatibleException>(() => record.Recover(store, lease, default, new WorkRecovery(1, Version: 1)));
+        await Assert.ThrowsAsync<WorkerRecoveryIncompatibleException>(() => Create(WorkConfiguration.Default).Recover(store, lease, default));
         await record.Recover(store, lease, default, new WorkRecovery());
         Assert.Equal(2, record.Recovery.Version);
         await record.PersistProgress(WorkerState.Running, 0, 0, default);
         Assert.Empty(store.Recovery);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => record.Recover(store, lease, default,
+        await Assert.ThrowsAsync<WorkerRecoveryIncompatibleException>(() => record.Recover(store, lease, default,
             new WorkRecovery(1, Version: 2, Configuration: new WorkerReconfiguration(Recurrence:
                 WorkRecurrenceConfiguration.Every(TimeSpan.FromMinutes(5))))));
         Assert.True(record.WatchDeadline(new WorkRecovery(30)).IsCompleted);

@@ -1852,6 +1852,111 @@ public sealed class WorkflowRuntimeShould
         Assert.Equal(WorkflowStepRunStatus.Completed, run.Steps.Single(step => step.Name == "join").Status);
     }
 
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
+    public async Task PreserveSiblingAcrossBranchJoin(bool durable, bool joinedBranchFirst, bool cancel)
+    {
+        var services = new ServiceCollection();
+        if (durable)
+        {
+            services.AddSingleton<IWorkPersistenceStore>(new TestWorkflowPersistenceStore());
+        }
+
+        void Configure(IWorkConfigurationBuilder configuration)
+        {
+            if (durable)
+            {
+                configuration.QueueDurably();
+            }
+        }
+
+        const string name = "branch-scope";
+        var attempts = new ConcurrentQueue<WorkerId>();
+        var localCalls = 0;
+        var downstream = 0;
+        services.AddWorkableSystem(durable ? "workflow-tests" : null, builder =>
+        {
+            builder.RequireAuthorization(false);
+            builder.AddWork(WorkDefinition.Create("flaky"), (context, _, _) =>
+            {
+                attempts.Enqueue(context.WorkerId);
+                return Task.FromResult(attempts.Count == 1
+                    ? WorkExecutionResult.Failure([WorkMessage.Error("retry", "Retry me.")])
+                    : WorkExecutionResult.Success());
+            }, Configure);
+            builder.AddWork(WorkDefinition.Create("local"), (_, _, _) =>
+            {
+                Interlocked.Increment(ref localCalls);
+                return Task.FromResult(WorkExecutionResult.Success());
+            }, Configure);
+            builder.AddWork(WorkDefinition.Create("publish"), (_, _, _) =>
+            {
+                Interlocked.Increment(ref downstream);
+                return Task.FromResult(WorkExecutionResult.Success());
+            }, Configure);
+            builder.AddWorkflow(WorkflowDefinition.Create(name, coordination: durable
+                ? WorkflowCoordinationConfiguration.Durable
+                : WorkflowCoordinationConfiguration.Default),
+                workflow => workflow.RunParallel("parallel", parallel =>
+                {
+                    void Joined() => parallel.Branch("joined", branch => branch
+                        .DispatchWork("ready", WorkDefinition.Create("local")).Join("local-join"));
+                    if (joinedBranchFirst)
+                    {
+                        Joined();
+                    }
+
+                    parallel.DispatchWork("sibling", WorkDefinition.Create("flaky"));
+                    if (!joinedBranchFirst)
+                    {
+                        Joined();
+                    }
+                }).Join("outer-join").DispatchWork("publish", WorkDefinition.Create("publish")));
+        });
+
+        await using var provider = services.BuildServiceProvider();
+        var system = Assert.IsType<InMemoryWorkSystem>(provider.GetRequiredService<IWorkSystemRegistry>().Default);
+        await system.Start();
+        var context = WorkRequestContext.Create(WorkInvocationChannel.InProcess);
+        var handle = await system.WorkflowRuntime.Start(name, context);
+        var run = handle.RunId!.Value;
+        await TestEventually.Until(() => system.WorkflowRuntime.Get(run)?.Status != WorkflowRunStatus.Running,
+            "Expected the failed sibling to block the outer join.");
+        Assert.Equal(WorkflowRunStatus.Blocked, system.WorkflowRuntime.Get(run)!.Status);
+        Assert.Equal(0, downstream);
+        var id = Assert.Single(attempts);
+        var adapter = new WorkflowRunViewAdapter();
+        var detail = await adapter.Run(system, context, run);
+        Assert.Equal(1, detail!.OutstandingChildren.ByState[WorkerState.Failed]);
+        Assert.Equal(1, Assert.Single((await adapter.Runs(system, context)).Runs).OutstandingChildren.Total);
+        Assert.Equal(id.Value, Assert.Single(detail.Steps.Single(step => step.Name == "outer-join").ChildWorkerIds));
+        var local = detail.Steps.Single(step => step.Name == "parallel").Steps.Single(step => step.Name == "joined");
+        Assert.Empty(local.Steps.Single(step => step.Name == "local-join").ChildWorkerIds);
+
+        if (cancel)
+        {
+            Assert.True((await system.WorkflowRuntime.Execute(run, WorkflowAction.Cancel, context)).IsAccepted);
+            Assert.Equal(WorkerState.Canceled, (await system.Query.Worker(id))!.State);
+            Assert.Equal(WorkflowRunStatus.Canceled, system.WorkflowRuntime.Get(run)!.Status);
+        }
+        else
+        {
+            Assert.True((await system.Workers.Execute((await system.Query.Worker(id))!.Version, WorkAction.Start)).IsAccepted);
+            await TestEventually.Until(() => system.WorkflowRuntime.Get(run)?.Status == WorkflowRunStatus.Completed,
+                "Expected a successful retry to unblock the outer join.");
+        }
+
+        Assert.Equal(cancel ? new[] { id } : new[] { id, id }, attempts.ToArray());
+        Assert.Equal(1, localCalls);
+        Assert.Equal(cancel ? 0 : 1, downstream);
+        await system.Stop();
+    }
+
     [Fact]
     public async Task ExecuteParallelBranchBodiesConcurrently()
     {
@@ -2222,6 +2327,39 @@ public sealed class WorkflowRuntimeShould
     }
 
     [Fact]
+    public async Task RejectNonDurableWorkflowBeforeItsFanOutCanQueueOrphanedDurableChildren()
+    {
+        var calls = 0;
+        using var provider = new ServiceCollection().AddWorkableSystem(builder =>
+        {
+            builder.RequireAuthorization(false);
+            builder.AddWork(WorkDefinition.Create("sample.load"), (_, _, _) =>
+            {
+                Interlocked.Increment(ref calls);
+                return Task.FromResult(WorkExecutionResult.Success(WorkOutput.FromJson("""{"items":[{"id":"one"}]}""")));
+            });
+            builder.AddWork(WorkDefinition.Create("sample.durable"), (_, _, _) => Task.FromResult(WorkExecutionResult.Success()),
+                c => c.CoordinatePersistently().QueueDurably());
+            builder.AddWorkflow(WorkflowDefinition.Create("workflow.invalid.fan-out"), workflow =>
+            {
+                var source = workflow.DispatchWork<DispatchEachSourceOutput>("load", Work("sample.load"));
+                workflow.DispatchEach("send", source, Work("sample.durable"), output => output.Items);
+            });
+        }).BuildServiceProvider();
+        var system = (InMemoryWorkSystem)provider.GetRequiredService<IWorkSystemRegistry>().Default;
+        await system.Start();
+        try
+        {
+            var handle = await system.WorkflowRuntime.Start("workflow.invalid.fan-out",
+                WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+            Assert.False(handle.StartOutcome.IsAccepted);
+            Assert.Contains(handle.StartOutcome.Messages, m => m.Code == "workable.workflow.child_durability_requires_durable_workflow");
+            Assert.Equal(0, calls);
+        }
+        finally { await system.Stop(); }
+    }
+
+    [Fact]
     public async Task RejectNonDurableWorkflowThatDispatchesDurableWorkInsideBranch()
     {
         var services = new ServiceCollection();
@@ -2333,6 +2471,21 @@ public sealed class WorkflowRuntimeShould
         Assert.True(store.Enqueued[0].Configuration.Coordination.IsDurabilityEnabled);
         Assert.NotNull(store.GetWorkflowRun(handle.RunId!.Value));
         Assert.DoesNotContain(handle.RunId.Value, store.DeletedWorkflowRuns);
+
+        // Restore the queue as it stood after the receipt committed but before cleanup.
+        await system.Stop();
+        var child = Assert.Single(store.Enqueued).WorkerId;
+        Assert.Contains(child, store.DeletedFinalWorkers);
+        store.DeletedFinalWorkers.Clear();
+        store.Requeue(child);
+        store.RequireWorkflowReadBeforeNextClaim();
+        using var replacement = services.BuildServiceProvider();
+        var recovered = GetNamedSystem(replacement, "workflow-tests");
+        await recovered.Start();
+        await TestEventually.Until(async () => !await store.DurableWorkerExists(child));
+        Assert.Null(await recovered.Query.Worker(child));
+        Assert.Equal(1, Volatile.Read(ref ran));
+        await recovered.Stop();
     }
 
     [Fact]
@@ -5179,7 +5332,7 @@ public sealed class WorkflowRuntimeShould
         }
     }
 
-    private sealed class TestWorkflowPersistenceStore : IWorkPersistenceStore
+    internal sealed class TestWorkflowPersistenceStore : IWorkPersistenceStore
     {
         private readonly Lock sync = new();
         private readonly Queue<WorkQueueDurabilityEnqueueRequest> pending = [];

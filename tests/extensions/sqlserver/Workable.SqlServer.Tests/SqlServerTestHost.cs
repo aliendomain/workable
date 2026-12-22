@@ -47,7 +47,9 @@ public sealed class SqlServerTestHost : IAsyncLifetime
         {
             InitialCatalog = databaseName,
             ConnectTimeout = 5,
-            Pooling = false,
+            // A unique catalog scopes reuse to one test. Keep readiness probes
+            // unpooled so a failed startup login cannot block the next probe.
+            Pooling = !string.Equals(databaseName, "master", StringComparison.OrdinalIgnoreCase),
         };
 
         return builder.ConnectionString;

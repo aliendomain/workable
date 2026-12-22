@@ -54,7 +54,9 @@ internal static class WorkflowExecutionSupport
                 .Distinct()
                 .Select(workerId => new PendingChildCompletion(
                     workerId,
-                    createWorkerHandle(workerId).WaitForCompletion(pendingCancellation.Token)))
+                    run.TryGetChildReceipt(workerId, out var receipt)
+                        ? Task.FromResult(FromReceipt(receipt))
+                        : createWorkerHandle(workerId).WaitForCompletion(pendingCancellation.Token)))
                 .ToArray();
             var completions = new WorkflowChildCompletionQueue(
                 pending.Select(static item => (item.WorkerId, item.Completion)));
@@ -103,6 +105,32 @@ internal static class WorkflowExecutionSupport
             WorkCompletionStatus.Invalid => WorkflowRunStatus.Failed,
             _ => WorkflowRunStatus.Failed,
         };
+
+    // Each branch can continue as soon as its own wait is satisfied. A join
+    // waits on all its remaining members, a fan-out only on its source.
+    public static IEnumerable<IReadOnlyList<WorkerId>> BranchWaits(
+        WorkflowRunSnapshot snapshot,
+        RegisteredWorkflow workflow)
+    {
+        foreach (var step in snapshot.Steps)
+        {
+            if (step.BranchName is null || step.Status != WorkflowStepRunStatus.Running)
+            {
+                continue;
+            }
+
+            if (step.Kind == WorkflowStepKind.Join)
+            {
+                yield return step.WorkerIds;
+            }
+            else if (step.Kind == WorkflowStepKind.DispatchEach)
+            {
+                var source = FlattenSteps(workflow.Steps).OfType<DispatchEachWorkflowStepDefinition>()
+                    .Single(dispatch => dispatch.Name == step.Name).SourceStep;
+                yield return snapshot.Steps.Single(candidate => candidate.Name == source.StepName).WorkerIds;
+            }
+        }
+    }
 
     public static WorkflowCanceledChildBehavior ResolveCanceledChildBehavior(
         WorkflowRunState run,
@@ -446,7 +474,7 @@ internal static class WorkflowExecutionSupport
             ? getAuthoritativeWorker(workerId, cancellationToken)
             : session.Query.Worker(workerId, cancellationToken);
 
-    private static IEnumerable<WorkflowStepDefinition> FlattenSteps(
+    internal static IEnumerable<WorkflowStepDefinition> FlattenSteps(
         IEnumerable<WorkflowStepDefinition> steps)
     {
         foreach (var step in steps)
@@ -466,11 +494,21 @@ internal static class WorkflowExecutionSupport
         }
     }
 
+    internal static void ValidateTransactionalOutput(DispatchEachWorkflowStepDefinition consumer, WorkOutput? output)
+    {
+        if (!TryResolveDispatchEachArray(consumer, output, out _, out var message, materialize: false))
+        {
+            throw new InvalidOperationException(
+                $"CompleteDurably requires a successful result with the DispatchEach source output before commit. {message.Text}");
+        }
+    }
+
     private static bool TryResolveDispatchEachArray(
         DispatchEachWorkflowStepDefinition step,
         WorkOutput? output,
         out IReadOnlyList<JsonElement> items,
-        out WorkMessage message)
+        out WorkMessage message,
+        bool materialize = true)
     {
         if (string.IsNullOrWhiteSpace(output?.Json))
         {
@@ -505,7 +543,7 @@ internal static class WorkflowExecutionSupport
                 return false;
             }
 
-            items = resolved.EnumerateArray().Select(static item => item.Clone()).ToArray();
+            items = materialize ? resolved.EnumerateArray().Select(static item => item.Clone()).ToArray() : [];
             message = default!;
             return true;
         }

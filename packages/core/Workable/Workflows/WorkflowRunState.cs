@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 
 namespace Workable;
@@ -6,7 +7,9 @@ internal sealed class WorkflowRunState
 {
     private readonly Lock sync = new();
     private readonly List<WorkflowStepRunState> steps;
+    private readonly FrozenSet<string> skipCanceledSteps;
     private readonly Dictionary<WorkerId, WorkflowChildReceipt> childReceipts = [];
+    private readonly Dictionary<WorkerId, WorkQueueDurabilityLease> pendingReceiptLeases = [];
     private readonly Dictionary<WorkerId, HashSet<string>> workerStepNames = [];
     private readonly Action? onChanged;
     private readonly TaskCompletionSource<WorkflowRunCompletion> completion =
@@ -43,6 +46,7 @@ internal sealed class WorkflowRunState
         this.RequestContext = requestContext;
         this.CreatedAt = createdAt;
         this.steps = steps;
+        this.skipCanceledSteps = steps.Where(step => step.SkipCanceled).Select(step => step.Name).ToFrozenSet();
         this.RebuildWorkerStepIndexLocked();
         this.onChanged = onChanged;
         this.status = WorkflowRunStatus.Running;
@@ -75,7 +79,7 @@ internal sealed class WorkflowRunState
             input,
             requestContext,
             DateTimeOffset.UtcNow,
-            FlattenStepDefinitions(workflow.Steps).Select(WorkflowStepRunState.FromDefinition).ToList(),
+            CreateSteps(workflow.Steps).ToList(),
             onChanged);
 
     public static WorkflowRunState Rehydrate(
@@ -94,11 +98,7 @@ internal sealed class WorkflowRunState
             record.Input,
             record.RequestContext,
             record.CreatedAt,
-            FlattenStepDefinitions(workflow.Steps)
-                .Select(step => WorkflowStepRunState.FromDefinition(
-                    step,
-                    persistedSteps.TryGetValue(step.Name, out var persisted) ? persisted : null))
-                .ToList(),
+            CreateSteps(workflow.Steps, persistedSteps).ToList(),
             onChanged);
         run.status = record.Status;
         run.pendingControlAction = ParsePendingControlAction(record.PendingControlAction);
@@ -268,7 +268,9 @@ internal sealed class WorkflowRunState
 
                         break;
                     case WorkflowStepKind.Join:
-                        if (step.Status == WorkflowStepRunStatus.Completed)
+                        // The flattened list also contains joins local to parallel branches.
+                        // Only a top-level join settles the whole run's outstanding work.
+                        if (step.BranchName is null && step.Status == WorkflowStepRunStatus.Completed)
                         {
                             outstanding.Clear();
                         }
@@ -397,7 +399,8 @@ internal sealed class WorkflowRunState
 
                 foreach (var workerId in workerIds)
                 {
-                    if ((omitResolved && this.childReceipts.ContainsKey(workerId)) ||
+                    if ((omitResolved && this.childReceipts.TryGetValue(workerId, out var receipt) &&
+                        (receipt.State == WorkerState.Completed || this.IsSkipped(receipt))) ||
                         (requireReadable && !IsReadable(workerId)))
                     {
                         continue;
@@ -438,22 +441,30 @@ internal sealed class WorkflowRunState
                 return new WorkflowWorkerIdPage(page, totalCount);
             }
 
-            if (selected.Kind == WorkflowStepKind.Join)
+            if (selected.Kind == WorkflowStepKind.Join && selected.Status != WorkflowStepRunStatus.Completed)
             {
                 if (selected.WorkerIds.Count > 0)
                 {
-                    Include(selected.WorkerIds, omitResolved: false, requireReadable: true);
+                    // A join stops waiting at the first blocker. Siblings can settle later.
+                    Include(selected.WorkerIds, omitResolved: true, requireReadable: true);
                     return new WorkflowWorkerIdPage(page, totalCount);
                 }
 
+                var inScope = selected.BranchName is null;
                 foreach (var step in this.steps)
                 {
-                    if (string.Equals(step.Name, selected.Name, StringComparison.Ordinal))
+                    if (!inScope)
+                    {
+                        inScope = step.Name == selected.BranchName;
+                        continue;
+                    }
+
+                    if (step == selected)
                     {
                         break;
                     }
 
-                    if (step.Kind == WorkflowStepKind.Join &&
+                    if (step.Kind == WorkflowStepKind.Join && step.BranchName == selected.BranchName &&
                         step.Status == WorkflowStepRunStatus.Completed)
                     {
                         page.Clear();
@@ -505,7 +516,18 @@ internal sealed class WorkflowRunState
         }
     }
 
-    public bool RecordChildReceipt(WorkflowChildReceipt receipt)
+    public void AcknowledgeReceipts(IReadOnlyList<WorkQueueDurabilityLease> leases)
+    {
+        lock (this.sync)
+        {
+            foreach (var lease in leases)
+            {
+                this.pendingReceiptLeases.Remove(lease.WorkerId);
+            }
+        }
+    }
+
+    public bool RecordChildReceipt(WorkflowChildReceipt receipt, WorkQueueDurabilityLease? lease = null)
     {
         lock (this.sync)
         {
@@ -523,6 +545,12 @@ internal sealed class WorkflowRunState
             }
 
             this.childReceipts[receipt.WorkerId] = receipt;
+            // Every checkpoint that can expose this receipt must prove ownership,
+            // including coalesced writes and racing control actions.
+            if (lease is not null)
+            {
+                this.pendingReceiptLeases[receipt.WorkerId] = lease;
+            }
             this.onChanged?.Invoke();
             return true;
         }
@@ -772,6 +800,9 @@ internal sealed class WorkflowRunState
         }
     }
 
+    private bool IsSkipped(WorkflowChildReceipt receipt)
+        => receipt.State == WorkerState.Canceled && this.skipCanceledSteps.Contains(receipt.StepName);
+
     internal WorkflowRunSnapshot ToOperatorSnapshot(int maximumWorkerIds)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maximumWorkerIds);
@@ -798,6 +829,7 @@ internal sealed class WorkflowRunState
                 this.messages,
                 retainedReceipts)
             {
+                SkippedChildren = retainedReceipts.Where(this.IsSkipped).Select(receipt => receipt.WorkerId).ToFrozenSet(),
                 DefinitionId = this.DefinitionVersion.DefinitionId,
             };
         }
@@ -900,7 +932,10 @@ internal sealed class WorkflowRunState
             this.childReceipts.Values.ToArray(),
             this.DefinitionFingerprint,
             persistedPendingControlAction?.ToString(),
-            persistedPendingControlRequestContext);
+            persistedPendingControlRequestContext)
+        {
+            ReceiptLeases = [.. this.pendingReceiptLeases.Values],
+        };
 
     private static WorkflowAction? ParsePendingControlAction(string? value)
         => string.Equals(value, "Stop", StringComparison.Ordinal)
@@ -909,11 +944,14 @@ internal sealed class WorkflowRunState
                 ? action
                 : null;
 
-    private static IEnumerable<WorkflowStepDefinition> FlattenStepDefinitions(IEnumerable<WorkflowStepDefinition> steps)
+    private static IEnumerable<WorkflowStepRunState> CreateSteps(
+        IEnumerable<WorkflowStepDefinition> steps,
+        IReadOnlyDictionary<string, WorkflowStepPersistenceRecord>? persisted = null,
+        string? branchName = null)
     {
         foreach (var step in steps)
         {
-            yield return step;
+            yield return WorkflowStepRunState.FromDefinition(step, persisted?.GetValueOrDefault(step.Name), branchName);
 
             var childSteps = step switch
             {
@@ -922,7 +960,8 @@ internal sealed class WorkflowRunState
                 _ => [],
             };
 
-            foreach (var child in FlattenStepDefinitions(childSteps))
+            var scope = step is BranchWorkflowStepDefinition ? step.Name : branchName;
+            foreach (var child in CreateSteps(childSteps, persisted, scope))
             {
                 yield return child;
             }
@@ -988,14 +1027,20 @@ internal sealed class WorkflowRunState
 
         public IReadOnlyList<WorkerId> WorkerIds => this.workerIds;
 
-        public static WorkflowStepRunState FromDefinition(WorkflowStepDefinition definition)
-            => new(definition.Name, definition.Kind);
+        public string? BranchName { get; private init; }
+        public bool SkipCanceled { get; private init; }
 
         public static WorkflowStepRunState FromDefinition(
             WorkflowStepDefinition definition,
-            WorkflowStepPersistenceRecord? record)
+            WorkflowStepPersistenceRecord? record,
+            string? branchName)
         {
-            var state = new WorkflowStepRunState(definition.Name, definition.Kind);
+            var state = new WorkflowStepRunState(definition.Name, definition.Kind)
+            {
+                BranchName = branchName,
+                SkipCanceled = definition is DispatchEachWorkflowStepDefinition
+                    { CanceledChildBehavior: WorkflowCanceledChildBehavior.Continue },
+            };
             if (record is null)
             {
                 return state;
@@ -1078,7 +1123,7 @@ internal sealed class WorkflowRunState
                 this.workerIds.ToArray(),
                 this.StartedAt,
                 this.CompletedAt,
-                this.messages);
+                this.messages) { BranchName = this.BranchName };
 
         public WorkflowStepRunSnapshot ToOperatorSnapshot(
             HashSet<WorkerId> retainedWorkerIds,
@@ -1109,7 +1154,7 @@ internal sealed class WorkflowRunState
                 boundedWorkerIds,
                 this.StartedAt,
                 this.CompletedAt,
-                this.messages);
+                this.messages) { BranchName = this.BranchName };
         }
 
         public WorkflowStepPersistenceRecord ToPersistenceRecord()

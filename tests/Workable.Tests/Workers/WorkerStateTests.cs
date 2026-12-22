@@ -788,7 +788,7 @@ public sealed class WorkerStateTests
         var retryRequired = true;
         var attempts = 0;
         operations.SetWorkflowChildFinalizationRetryGuard(_ => retryRequired);
-        operations.SetWorkflowChildFinalizationObserver((_, _) =>
+        operations.SetWorkflowChildFinalizationObserver((_, _, _, _) =>
         {
             if (Interlocked.Increment(ref attempts) == 1)
             {

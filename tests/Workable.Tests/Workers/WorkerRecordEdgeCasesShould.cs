@@ -7,6 +7,39 @@ namespace Workable.Tests;
 public sealed class WorkerRecordEdgeCasesShould
 {
     [Fact]
+    public async Task OnlyTheCurrentLoopCanWaitForOrFinishAReconfiguredRecurrence()
+    {
+        var interval = TimeSpan.FromMinutes(1);
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var worker = CreateWorker("record.restart", WorkConfiguration.Default with
+        {
+            Recurrence = WorkRecurrenceConfiguration.Every(interval),
+        });
+        worker.DeadlineClock = clock;
+        var due = clock.GetUtcNow() + interval;
+        Assert.True(worker.Start(worker.Revision, true, out var previous, default).IsAccepted);
+        worker.CompleteRecurringIteration(WorkExecutionResult.Success(), true, due);
+        Assert.True(worker.RequestPause(worker.Revision).IsAccepted);
+        worker.SignalCurrentCompletion();
+        Assert.True(worker.Start(worker.Revision, true, out var current, default).IsAccepted);
+        worker.CompleteRecurringIteration(WorkExecutionResult.Success(), true, due);
+
+        // The paused loop was still delivering its waiting event when the restart occurred.
+        // It must neither subscribe to the new timer nor settle the new iteration.
+        await worker.WaitForRecurrenceInterval(interval, previous).WaitAsync(TimeSpan.FromSeconds(2));
+        var pending = worker.WaitForRecurrenceInterval(interval, current);
+        Assert.False(pending.IsCompleted);
+        Assert.True(worker.Reconfigure(new WorkerReconfiguration(Recurrence: WorkRecurrenceConfiguration.Disabled),
+            worker.Revision).IsAccepted);
+        await pending.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(WorkCompletionStatus.Invalid, worker.CompleteStoppedRecurrence(previous));
+        Assert.Equal(WorkerState.Waiting, worker.State);
+        Assert.Equal(due, worker.ToSnapshot().NextRunAt);
+        Assert.Equal(WorkCompletionStatus.Completed, worker.CompleteStoppedRecurrence(current));
+        Assert.Null(worker.ToSnapshot().NextRunAt);
+    }
+
+    [Fact]
     public void RejectCompletionSignalsThatDoNotMatchTheCurrentLifecycle()
     {
         var queued = CreateWorker("record.invalid-completion");

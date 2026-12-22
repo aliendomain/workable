@@ -118,7 +118,7 @@ Workflow runs also publish event types through the same event stream:
 - `workflow.failed`
 - `workflow.canceled`
 
-`workflow.resume` is published both for explicit workflow-start requests against paused or blocked runs and for automatic resumes triggered after blocked failed child workers complete successfully.
+`workflow.resume` is published for explicit starts of paused or blocked runs and for automatic resumes. A single branch becoming ready can trigger a resume. The run can block again if a sibling still needs attention.
 
 Workflow events keep `WorkDefinitionName` equal to the workflow definition name, set `DefinitionKind` to `Workflow`, carry `WorkflowDefinitionId`, and use the system-reserved `workflow-run` identifier so event consumers can filter one workflow run without introducing a separate transport. Ordinary workers cannot claim this identifier. Step events carry the step name in their event payload.
 

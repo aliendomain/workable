@@ -8,9 +8,9 @@ internal sealed class WorkerIterationTransitionCoordinator(WorkerEventPublisher 
         workerEvents.IterationStarted(worker);
     }
 
-    public bool TryBeginRetryIteration(WorkerRecord worker)
+    public bool TryBeginRetryIteration(WorkerRecord worker, CancellationToken executionToken)
     {
-        if (!worker.TryBeginRetryIteration())
+        if (!worker.TryBeginRetryIteration(executionToken))
         {
             return false;
         }
@@ -19,9 +19,9 @@ internal sealed class WorkerIterationTransitionCoordinator(WorkerEventPublisher 
         return true;
     }
 
-    public bool TryBeginNextRecurringIteration(WorkerRecord worker)
+    public bool TryBeginNextRecurringIteration(WorkerRecord worker, CancellationToken executionToken)
     {
-        if (!worker.TryBeginNextRecurringIteration())
+        if (!worker.TryBeginNextRecurringIteration(executionToken))
         {
             return false;
         }

@@ -100,6 +100,10 @@ A handle can return `WorkCompletionStatus.Suspended`. Use the worker ID to retri
 
 ## Retain and redact approval history
 
+A canceled parent withdraws any outstanding child approval. A decision committed first remains in history. A remote owner or replacement performs the withdrawal as an internal cancellation, without impersonating a reviewer. Authorization, projection and expiry apply to the resulting records as usual. A child awaiting external input also stops. Only approval requests produce approval history.
+
+A retained worker snapshot can show `CheckpointAt`. Final queue cleanup removes the private checkpoint and pending recovery data. Keep business receipts, unresolved external operations and any required long-term progress history in application storage. Do not rely on a checkpoint as the only record that a payment or other external effect may need investigation.
+
 A terminal approval decision starts a **24-hour** retention period by default. The clock starts at `DecidedAt` for approval, rejection, expiry or withdrawal. The interval is independent of the pending request's deadline, the worker's lifetime and final-worker retention. Resolving a request for external input does not create an approval record.
 
 Choose the policy on the host. This example keeps seven days of decisions and omits the input, subject and all free text except a fixed summary.
@@ -139,12 +143,20 @@ The SQL provider hides expired rows immediately on read. A running durable syste
 | Newly accepted | Use the configured start policy. |
 | Executing or interrupted | Re-enter through the queue. An explicit manual start survives interruption. |
 | Paused or acknowledged pause in progress | Finish the pause on recovery. Wait for an explicit start. |
-| Waiting or retrying | Preserve the deadline, retry budget and iteration progress. A previously started manual worker continues without another start. Overdue work is eligible as soon as capacity permits. Disabling recurrence during a restored wait completes the worker without another iteration. |
+| Waiting or retrying | Preserve the deadline, retry budget and iteration progress. A previously started manual worker continues without another start. Overdue work is eligible as soon as capacity permits. Disabling [recurrence](recurrence.md) while waiting preserves the last occurrence's outcome (`Completed` or `Failed`) without another iteration. |
 | Suspended | Restore the pending request with its ID, revision and deadline. |
 | Failed | Retain for operator action or configured automatic cancellation. |
 | Canceled or completed | Clean up the queue and checkpoint, release admission capacity and apply final-worker retention. |
 
+A fresh SQL worker with `DoNotStart()` can have an owner without occupying an execution slot. The same applies after approval until explicit start. A previously started manual worker recovering a retry still competes for capacity. Leaving a retry or recurrence wait clears `NextRunAt`.
+
 A running worker keeps its execution slot during `Pausing`, including while its executor runs cleanup. After the executor returns, Workable saves `Paused` and releases the execution slot. With SQL Server persistent concurrency, a new owner can restore a paused or suspended worker even when all execution slots are busy. The owner can process an approval deadline without a slot. Starting execution still requires capacity.
+
+### Stopping and restarting a durable system
+
+Shutdown closes admission of claimed workers before taking the interruption snapshot. A claim still waiting on storage can remain leased until expiry. Stopping the system does not cancel that work or its workflow. A host that restarts the same system instance renews only the leases it has accepted in the new lifetime.
+
+After the old lease expires, a compatible owner can reclaim the same worker ID. Allow for lease expiry and the next queue poll when estimating recovery time. A business operation that already ran can run again unless its effect and durable completion committed together.
 
 ### Handling uncertain writes
 
@@ -164,6 +176,14 @@ Recovery waits start at 100 ms and double up to 5 seconds. During a persistent o
 
 SQL Server queue schema version 6 stores the latest progress and pending request together in `WorkRecovery`. Updates check lease ownership, expiry and the previous generation. A decision and the corresponding `WorkApprovalHistory` insert share one transaction. Final queue cleanup and purge leave history subject to its independent retention policy. Treat the audit table and history endpoint as sensitive.
 
-Held workers remain materialized by the owning Workable runtime, which renews the queue lease. They can recover after a stopped host's lease expires. A live host is necessary to process deadlines. A resumed worker competes for capacity under the configured concurrency limits. Reconfiguration preserves the revised worker settings and control revision on recovery. A claim checks the saved policy and version against the registered definition before executing. Drain old workers or deploy a compatible definition before changing them. A provider implementing only `IWorkPersistenceStore` retains legacy queue replay behavior and cannot enable the optional lifecycle features.
+Held workers remain materialized by the owning Workable runtime, which renews the queue lease. They can recover after a stopped host's lease expires. A live host is necessary to process deadlines. A resumed worker competes for capacity under the configured concurrency limits. Reconfiguration preserves the revised worker settings and control revision on recovery. A provider implementing only `IWorkPersistenceStore` retains legacy queue replay behavior and cannot enable the optional lifecycle features.
+
+### Changing application versions
+
+Drain old workers or keep a compatible registration available before changing the lifecycle policy or checkpoint format. Increase `LifecycleVersion` when the new code cannot safely interpret old data. Workable compares the stored policy and recovery version with the registration. It does not inspect the meaning of a checkpoint or convert it for you.
+
+On a mismatch or an unsupported saved reconfiguration, the host logs the definition, worker ID and reason, skips that worker and continues with the rest of the batch. The row keeps its original identity, disposition and recovery data. The host does not renew that lease. A compatible host can recover the worker after expiry. An incompatible host may claim it again. The built-in SQL Server provider releases the unused execution slot while the skipped row waits for lease expiry. If that release fails, the lease still bounds the reservation. Custom providers and wrappers may keep the slot until expiry. A skipped worker does not appear as a newly restored worker in that host's queries.
+
+Changing reviewer group grants alone preserves an outstanding approval request. The host checks the current grants and the separation-of-duties rule against the original requester when a reviewer submits a decision. A change to the lifecycle policy itself can prevent recovery.
 
 Worker snapshots expose `Suspension` and `CheckpointAt`. The checkpoint contents stay private to the worker. Watch lifecycle events such as `worker.suspended`, `worker.restored`, `worker.approve`, `worker.reject` and `worker.resolve`. Check the action status to distinguish accepted and denied requests. The `Workable.Workers` meter publishes `workable.worker.lifecycle.changes` with an `operation` tag. Track `retrying_save` separately from successful changes.

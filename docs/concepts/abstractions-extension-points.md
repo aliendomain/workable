@@ -102,6 +102,8 @@ The durability-related record types all describe one coherent protocol:
 - `WorkflowStepPersistenceRecord`
 - `WorkflowPersistenceDeleteRequest`
 - `IWorkflowPersistenceTransaction`
+- `IWorkflowChildCompletionTransaction`
+- `ITransactionalWorkflowReceiptStore`
 
 `WorkQueueDurabilityEntry` is the payload that comes back from `ClaimReady(...)`. It carries the lease plus the definition name, input, options, configuration, origin, and creation time needed to materialize work back into memory.
 
@@ -110,6 +112,28 @@ The durability-related record types all describe one coherent protocol:
 `IWorkflowPersistenceTransaction` extends `IWorkQueueDurabilityTransaction`, which lets one store-defined transaction span workflow-run persistence and durable child-worker enqueue.
 
 Workable uses that transaction boundary when a durable workflow advances from one dispatch boundary to the next. The same provider transaction can hold the updated workflow-run snapshot and the child workers that were queued from that step.
+
+### Transactional workflow receipts
+
+A store serving workflows that dispatch `CompleteDurably` children must implement `ITransactionalWorkflowReceiptStore`. Workable rejects an unsupported start with `workable.workflow.transactional_receipts_required`. The executing host also checks the provider and transaction before attempting to delete a child, including when it claims an existing dispatch. Ordinary queue work and workflows without transactional children do not require this capability.
+
+Implement `IWorkflowChildCompletionTransaction` on the executor's queue transaction. Its `WorkflowTransaction` property must expose the same open database transaction. The runtime borrows this view. The executor retains responsibility for commit, rollback and disposal. `Result` carries a successful `WorkExecutionResult` when supplied. See [transactional workflow results](../guides/configuration/queue-durability.md#transactional-workflow-results) for the no-result behavior.
+
+After validating the result, the runtime calls transactional `DeleteFinal` to verify ownership. It then reads the scoped parent through `WorkflowPersistenceReadRequest.Transaction` and calls `StageWorkflowChildReceipt` at that revision. Check the revision and increment it once, preserving other receipts and the graph. Use the same open transaction for all three operations. SQL Server takes an update lock during the scoped read. The queue deletion already checked the lease, so this write does not supply a second lease check. On any failure the executor must roll back.
+
+A subsequent read outside the transaction must return committed state and preserve child identity, completion time, messages and output. When there is no matching receipt, `RenewLeases` must reject a missing row, expired lease or changed lease ID. A failed read or renewal prevents a local retry.
+
+### Workflow concurrency and recovery
+
+For optimistic concurrency, return the current `RunRevision` from `ListWorkflowRuns`. Workable supplies zero for a new run and the expected revision for subsequent writes and deletes. Compare the revision inside the write transaction, advance it by one per successful upsert and verify each supplied `ReceiptLeases` entry still owns an unexpired queue row. These leases are transient write conditions. Never serialize them into the saved run. Throw `WorkflowPersistenceConflictException` on a mismatch without committing the dispatch. The runtime retires the stale local run when it cannot reconcile a conflict. Providers that ignore these fields cannot offer the same protection against competing owners. Direct SQL store callers that omit the revision retain unconditional writes.
+
+During child recovery and receipt reconciliation, `ListWorkflowRuns` can receive a `WorkflowPersistenceReadRequest.RunId` filter. Return that run in the requested scope, including its latest committed revision and receipts. Workable also checks the scope and ID when reading from older providers that list the whole scope. A child owner can publish its result against the saved dispatch even when it has no local parent. Each write checks the original lease.
+
+If a dispatch encounters a conflict, `WorkflowPersistenceReadRequest.Transaction` carries the open dispatch transaction. Read through that transaction so the query sees its locks and cannot wait on another connection owned by the same operation. If the only progress was independent receipts on the previous graph, the runtime can retry the conditional snapshot write with those receipts and the already staged child IDs. It does not repeat the enqueue. Incompatible graph progress causes the transaction to roll back.
+
+Set `WorkQueueDurabilityEntry.IsFirstClaim` only when the store can establish that no previous owner claimed this row. The default is false. Even on a first claim, the host can read the saved run to verify the graph fingerprint, parent status and dispatched worker ID before executing the child. Make the committed dispatch visible when its queue entry becomes claimable. On a reclaim the host also checks for a matching success, even if the workflow began after host startup. The built-in SQL Server store can read parents and remaining lease times in one database round trip. Other lifecycle stores use separate parent and lease reads before invocation. Make `IWorkLifecycleStore.Load` reject stale leases. Stores without lifecycle support do not provide this second ownership check.
+
+Only return a generation-zero `WorkRecovery` when the claim has no saved lifecycle state. A null recovery value requires a separate load from a lifecycle store. Recovery after parent cancellation must preserve existing terminal decisions. A pending approval withdrawal and the canceled state commit together under the new lease. Providers should order review and resolution writes against persisted parent cancellation inside the same transaction. Workable checks before the action, but a provider that omits the transactional check can accept a decision that races with cancellation. The built-in SQL Server provider checks both the committed cancellation request and final status. A provider without lifecycle storage still receives parent checks before execution and after ordinary success.
 
 Durable joins coalesce outstanding-child retention checks through `DurableWorkersExist(...)`. Providers should override it with one set-based lookup; its default implementation calls `DurableWorkerExists(...)` for each id so existing providers remain compatible.
 

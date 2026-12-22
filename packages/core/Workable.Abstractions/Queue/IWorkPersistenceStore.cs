@@ -175,7 +175,7 @@ public interface IWorkPersistenceStore
             new InvalidOperationException("This persistence store does not support workflow persistence transactions."));
 
     /// <summary>
-    /// Lists durable workflow runs that should be materialized for one system during startup.
+    /// Reads durable workflow runs for startup or receipt reconciliation.
     /// </summary>
     /// <param name="request">The read request describing the target system.</param>
     /// <param name="cancellationToken">A token that cancels the read operation.</param>
@@ -396,6 +396,12 @@ public sealed record WorkQueueDurabilityEntry(
     public bool ReadyQueueDrained { get; init; }
 
     /// <summary>
+    /// True only when the store can prove this entry has never been claimed.
+    /// Otherwise a workflow child may need to check for a previously committed receipt.
+    /// </summary>
+    public bool IsFirstClaim { get; init; }
+
+    /// <summary>
     /// Gets the origin metadata extracted from <see cref="RequestContext"/>.
     /// </summary>
     public WorkOrigin Origin => this.RequestContext.Origin;
@@ -509,6 +515,20 @@ public sealed record WorkflowRunPersistenceRecord(
     WorkRequestContext? PendingControlRequestContext = null)
 {
     /// <summary>
+    /// Gets the persisted run revision, or the revision expected by an upsert.
+    /// Zero requires a new row. Null leaves version checks to the provider.
+    /// A conditional store advances the revision by one on each committed write.
+    /// </summary>
+    public long? RunRevision { get; init; }
+
+    /// <summary>
+    /// Gets the leases to verify in the same transaction as newly observed child receipts.
+    /// These write preconditions are not part of the saved workflow.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<WorkQueueDurabilityLease> ReceiptLeases { get; init; } = [];
+
+    /// <summary>
     /// Gets the origin metadata extracted from <see cref="RequestContext"/>.
     /// </summary>
     public WorkOrigin Origin => this.RequestContext.Origin;
@@ -540,7 +560,7 @@ public sealed record WorkflowStepPersistenceRecord(
     IReadOnlyList<WorkMessage> Messages);
 
 /// <summary>
-/// Represents a request to read durable workflow runs for one system during startup materialization.
+/// Represents a request to read durable workflow runs for one system.
 /// </summary>
 /// <param name="WorkSystemName">The configured system name.</param>
 public sealed record WorkflowPersistenceReadRequest(
@@ -550,6 +570,12 @@ public sealed record WorkflowPersistenceReadRequest(
     /// Gets the workflow persistence scope for this system.
     /// </summary>
     public string PersistenceScope => this.WorkSystemName;
+
+    /// <summary>Gets the specific run to read during reconciliation, or null for the whole system.</summary>
+    public WorkflowRunId? RunId { get; init; }
+
+    /// <summary>Gets the transaction for a scoped dispatch or child completion read.</summary>
+    public IWorkflowPersistenceTransaction? Transaction { get; init; }
 }
 
 /// <summary>
@@ -557,7 +583,19 @@ public sealed record WorkflowPersistenceReadRequest(
 /// </summary>
 /// <param name="RunId">The identifier of the workflow run to delete.</param>
 public sealed record WorkflowPersistenceDeleteRequest(
-    WorkflowRunId RunId);
+    WorkflowRunId RunId)
+{
+    /// <summary>Gets the revision required for a conditional delete, if supplied.</summary>
+    public long? RunRevision { get; init; }
+}
+
+/// <summary>Indicates a stale workflow revision or lost child lease during a durable workflow write.</summary>
+public sealed class WorkflowPersistenceConflictException(WorkflowRunId runId)
+    : InvalidOperationException($"The revision or child lease for workflow run '{runId.Value:D}' is no longer current.")
+{
+    // Only the receipt writer can identify a dispatch covered by a committed parent cancellation.
+    internal WorkerId? CanceledChild { get; init; }
+}
 
 /// <summary>
 /// Thrown when the underlying persistence store cannot be reached or used.

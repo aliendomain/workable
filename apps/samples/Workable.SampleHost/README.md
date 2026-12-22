@@ -47,6 +47,8 @@ The checked-in `workable-sqlserver-schema.sql` is generated from the same schema
 
 Set `WORKABLE_SAMPLE_SQLSERVER_CONTAINER_RUNTIME` to force a specific container runtime, `WORKABLE_SAMPLE_SQLSERVER_CONTAINER_IMAGE` to override the SQL Server image, or `WORKABLE_SAMPLE_SQLSERVER_CONTAINER_REUSE=false` to stop a newly created managed container when the sample host exits.
 
+The sample schema includes workflow persistence version 5. Its upgrade from version 4 adds a revision to existing runs so a stale host cannot overwrite a newer snapshot.
+
 Queue schema version 6 includes `WorkRecovery` for worker progress and `WorkApprovalHistory` for retained decisions. New decisions expire after 24 hours by default. The durable burst exercises recovery. To try checkpoints or approval requests, configure a definition as shown in the [worker lifecycle guide](../../../docs/guides/configuration/worker-lifecycle.md).
 
 The normal sample workload does not queue durable work. Use the Durable burst control on the root page to queue `sample.demo.durable` workers through the durable SQL queue. The durable sample is intentionally configured without idempotency, so it writes a `WorkQueueEntries` row and a `WorkEntries` payload row with `HasIdempotencyReservation = 0`.

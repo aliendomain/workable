@@ -145,6 +145,7 @@ public interface IWorkSystem : IAsyncDisposable
 
     /// <summary>
     /// Stops the system using a caller-scoped request context.
+    /// Graceful shutdown waits for in-progress workflow child finalization before flushing durable queue cleanup.
     /// </summary>
     /// <param name="requestContext">The caller context recorded for the stop action and used for access checks.</param>
     /// <param name="cancellationToken">A token that cancels the stop request before shutdown completes.</param>

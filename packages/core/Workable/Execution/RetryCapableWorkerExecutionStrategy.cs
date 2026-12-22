@@ -76,9 +76,15 @@ internal abstract class RetryCapableWorkerExecutionStrategy(
         var retryResult = attempt.IsExceptionFailure
             ? WorkExecutionResult.Failure([attempt.RequiredExceptionFailureMessage])
             : attempt.RequiredResult;
-        var due = DateTimeOffset.UtcNow + retryDelay;
+        var due = worker.DeadlineClock.GetUtcNow() + retryDelay;
         await worker.PersistProgress(WorkerState.Retrying, nextRetryAttempt, worker.Recovery.Failures, cancellationToken, due);
-        worker.CompleteRetryIteration(retryResult, retryDelay, nextRetryAttempt, due);
+        var status = worker.CompleteRetryIteration(retryResult, retryDelay, nextRetryAttempt, due);
+        if (status is WorkCompletionStatus.Paused or WorkCompletionStatus.Canceled)
+        {
+            this.WorkerEvents.CompletionRecorded(worker, status);
+            return RetryIterationResult.Stop(worker.ToCompletion(status));
+        }
+
         this.WorkerEvents.IterationFailed(worker);
         if (attempt.IsExceptionFailure)
         {
@@ -88,7 +94,7 @@ internal abstract class RetryCapableWorkerExecutionStrategy(
         this.WorkerEvents.Retrying(worker, retryDelay);
         await worker.WaitForRecurrenceInterval(retryDelay, cancellationToken);
 
-        if (!this.IterationTransitions.TryBeginRetryIteration(worker))
+        if (!this.IterationTransitions.TryBeginRetryIteration(worker, cancellationToken))
         {
             return RetryIterationResult.Stop(worker.ToCompletion(WorkerStateMachine.CompletionStatusFor(worker.State)));
         }

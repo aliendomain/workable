@@ -8,6 +8,8 @@ By default, failed workers stay in `Failed` until someone explicitly starts or c
 
 Durably queued failed workers persist their failed disposition and failure time. After a process restart, Workable restores them in `Failed` without executing them. Failed-row recovery runs during startup and on a separate lease-duration interval, not on the normal ready-work notification path. If auto-cancel is enabled and the persisted deadline has already passed, the normal failed-worker scheduler cancels them after restoration.
 
+When a lifecycle store is still saving the previous failure, a restart waits for that write before reserving execution capacity. This prevents a late failure write from freeing a new attempt’s slot. Canceling the pending start wait leaves the failure available for review.
+
 ## Settings
 
 | Setting | Default | Description |

@@ -6,7 +6,8 @@ internal sealed class NonDurableWorkflowExecutor(
     WorkflowEventPublisher? workflowEvents = null,
     Func<WorkerId, CancellationToken, Task<WorkerSnapshot?>>? getAuthoritativeWorker = null,
     WorkQueueService? delegatedQueue = null,
-    WorkerOperations? delegatedWorkers = null)
+    WorkerOperations? delegatedWorkers = null,
+    Func<WorkerId, Task>? reconcileRegisteredChild = null)
 {
     internal NonDurableWorkflowExecutor(
         Func<WorkRequestContext, IWorkSystemSession> createSession,
@@ -103,7 +104,8 @@ internal sealed class NonDurableWorkflowExecutor(
                 }
             }
 
-            return run.Complete();
+            // The runtime commits success under the same gate as operator actions.
+            return run.CreateFinalCompletion(WorkflowRunStatus.Completed);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -288,7 +290,7 @@ internal sealed class NonDurableWorkflowExecutor(
         var childCompletions = await Task.WhenAll(childTasks);
         foreach (var completion in childCompletions.Where(static completion => completion is not null))
         {
-            if (completion!.Status != WorkflowRunStatus.Canceled)
+            if (completion!.Status == WorkflowRunStatus.Failed)
             {
                 run.FailStep(step.Name, completion.Messages);
             }
@@ -330,7 +332,7 @@ internal sealed class NonDurableWorkflowExecutor(
                 cancellationToken);
             if (completion is not null)
             {
-                if (completion.Status != WorkflowRunStatus.Canceled)
+                if (completion.Status == WorkflowRunStatus.Failed)
                 {
                     run.FailStep(step.Name, completion.Messages);
                 }
@@ -403,6 +405,18 @@ internal sealed class NonDurableWorkflowExecutor(
         }
     }
 
+    private async Task RegisterChildren(WorkflowRunState run, string stepName, IReadOnlyList<WorkerId> workerIds)
+    {
+        run.MarkStepCompleted(stepName, workerIds);
+        if (reconcileRegisteredChild is not null)
+        {
+            foreach (var id in workerIds)
+            {
+                await reconcileRegisteredChild(id);
+            }
+        }
+    }
+
     private async Task<DispatchResult> Dispatch(
         WorkflowRunState run,
         IWorkSystemSession session,
@@ -433,7 +447,7 @@ internal sealed class NonDurableWorkflowExecutor(
             return new DispatchResult(false, null, messages);
         }
 
-        run.MarkStepCompleted(step.Name, handle.WorkerId is { } workerId ? [workerId] : []);
+        await RegisterChildren(run, step.Name, handle.WorkerId is { } workerId ? [workerId] : []);
         publisher.StepUpdated(run.ToSnapshot(), step.Name);
         return new DispatchResult(true, handle, []);
     }
@@ -514,7 +528,7 @@ internal sealed class NonDurableWorkflowExecutor(
             dispatchedHandles.Add(handle);
         }
 
-        run.MarkStepCompleted(step.Name, dispatchedHandles
+        await RegisterChildren(run, step.Name, dispatchedHandles
             .Where(handle => handle.WorkerId is not null)
             .Select(handle => handle.WorkerId!.Value)
             .ToArray());

@@ -25,6 +25,8 @@ internal sealed class WorkerOperations :
     private readonly WorkIterationStatusStream iterationStatusStream;
     private readonly ConcurrentDictionary<WorkerIterationReference, WorkCompletionStatus> iterationStatuses = [];
     private readonly ConcurrentDictionary<WorkerId, byte> finalizationInProgress = [];
+    private int workflowFinalizations;
+    private TaskCompletionSource? workflowFinalizationsDrained;
     private readonly InMemoryWorkMetricsSink metrics;
     private readonly IWorkSystemReadModelStore readModel;
     private readonly Lock lifecycleSync = new();
@@ -33,7 +35,7 @@ internal sealed class WorkerOperations :
     private readonly WorkConcurrencyCoordinator concurrency;
     private readonly FailedWorkerAutoCancelScheduler failedWorkerAutoCancel;
     private readonly WorkerRetentionScheduler retention;
-    private Func<WorkerSnapshot, CancellationToken, Task>? workflowChildFinalizationObserver;
+    private Func<WorkerSnapshot, CancellationToken, WorkQueueDurabilityLease?, bool, Task>? workflowChildFinalizationObserver;
     private Func<WorkerSnapshot, bool>? workflowChildFinalizationRetryGuard;
     private Func<WorkerSnapshot, bool>? workflowChildRetentionGuard;
     private Func<WorkerSnapshot, CancellationToken, Task>? workflowChildPurgedObserver;
@@ -48,6 +50,7 @@ internal sealed class WorkerOperations :
     private readonly string? logicalName;
     private readonly WorkExecutionDiagnosticsCoordinator? executionDiagnostics;
     private CancellationTokenSource systemExecutionLifetime = new();
+    private Task workflowCancellationTask = Task.CompletedTask;
     private volatile bool acceptingWork;
     private long workerCount;
     private long finalWorkerCount;
@@ -110,6 +113,7 @@ internal sealed class WorkerOperations :
             this.GetTrackedWorker,
             this.OnPersistedWorkerMaterialized,
             this.InterruptWorker,
+            this.ForgetWorkerAfterLeaseLoss,
             persistenceLogger,
             durabilityOptions);
         this.workerEvents = new WorkerEventPublisher(workSystemId, workSystemName, events, this.SynchronizeWorkerIfTracked, readModel);
@@ -164,7 +168,13 @@ internal sealed class WorkerOperations :
     internal void SetCompletionObserver(Action<WorkerRecord, WorkCompletionStatus>? observer)
         => this.workerEvents.CompletionObserved = observer;
 
-    internal void SetWorkflowChildFinalizationObserver(Func<WorkerSnapshot, CancellationToken, Task>? observer)
+    internal void SetWorkflowReceiptWriter(PrepareWorkflowReceipt prepare)
+        => this.persistence.PrepareReceipt = prepare;
+
+    internal void SetWorkflowClaimInspector(InspectWorkflowClaim inspect)
+        => this.persistence.InspectClaim = inspect;
+
+    internal void SetWorkflowChildFinalizationObserver(Func<WorkerSnapshot, CancellationToken, WorkQueueDurabilityLease?, bool, Task>? observer)
         => this.workflowChildFinalizationObserver = observer;
 
     internal void SetWorkflowChildFinalizationRetryGuard(Func<WorkerSnapshot, bool>? guard)
@@ -448,8 +458,11 @@ internal sealed class WorkerOperations :
         worker.IterationForgotten = this.ForgetIterationIfTracked;
     }
 
+    internal TimeProvider DeadlineClock { get; set; } = TimeProvider.System;
+
     private void AcceptWorkerIntoMemory(WorkerRecord worker)
     {
+        worker.DeadlineClock = this.DeadlineClock;
         this.AttachIndexCallbacks(worker);
         this.TrackWorker(worker);
         this.index.Register(worker);
@@ -496,6 +509,8 @@ internal sealed class WorkerOperations :
         this.failedWorkerAutoCancel.Start();
         this.retention.Start();
         this.persistence.StartBackgroundTasks();
+        if (this.persistenceStoreAvailable && this.persistence.InspectClaim is { } inspect)
+            this.workflowCancellationTask = this.WatchWorkflowCancellations(inspect, this.GetSystemExecutionLifetimeToken());
     }
 
     internal Task<WorkSystemStopResult> StopDispatching(CancellationToken cancellationToken)
@@ -514,6 +529,7 @@ internal sealed class WorkerOperations :
             this.acceptingWork = false;
         }
 
+        this.persistence.CloseClaims();
         var interruptedWorkers = this.InterruptActiveForSystemStop();
         await this.dispatcher.Stop(cancellationToken);
         await this.failedWorkerAutoCancel.Stop(cancellationToken);
@@ -525,6 +541,17 @@ internal sealed class WorkerOperations :
             this.systemExecutionLifetime.Cancel();
         }
 
+        await this.workflowCancellationTask.WaitAsync(cancellationToken);
+        // A terminal workflow child no longer participates in interruption.
+        // Its receipt must finish before we flush the resulting queue deletion.
+        Task drain;
+        lock (this.lifecycleSync)
+        {
+            drain = this.workflowFinalizations == 0
+                ? Task.CompletedTask
+                : (this.workflowFinalizationsDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+        await drain.WaitAsync(cancellationToken);
         await this.persistence.StopBackgroundTasks(cancellationToken);
         this.ClearWorkerMemory();
         return new WorkSystemStopResult(forceInterruptedWorkers)
@@ -547,6 +574,14 @@ internal sealed class WorkerOperations :
         return Task.FromResult(this.workers.TryGetValue(workerId, out var worker)
             ? worker.ToSnapshot()
             : null);
+    }
+
+    internal async Task WaitForSuccessfulFinalization(WorkerId workerId, CancellationToken cancellationToken)
+    {
+        if (this.workers.TryGetValue(workerId, out var worker) && worker.State == WorkerState.Completed)
+        {
+            await worker.WaitForCompletion(cancellationToken);
+        }
     }
 
     internal IWorkerHandle CreateHandle(WorkerId workerId)
@@ -711,12 +746,28 @@ internal sealed class WorkerOperations :
                 [WorkMessage.Error("workable.suspension.pending", "Suspension is being recorded. Refresh the worker.")]);
         }
 
-        if (action == WorkAction.Start && record.HasLifecycle && record.Revision == worker.Revision &&
-            record.State is WorkerState.Queued or WorkerState.Paused or WorkerState.Failed &&
-            !await record.ReserveExecution(cancellationToken))
+        // A remote parent can finish between the last observation and a manual
+        // restart or review. A late request must not reserve capacity or start a timer.
+        if (action is WorkAction.Start or WorkAction.Push or WorkAction.Approve or WorkAction.Reject or WorkAction.Resolve &&
+            record.WorkflowProvenance is { } child && record.CheckWorkflowExecution is not null &&
+            this.persistence.InspectClaim is { } inspect && !record.IsFinal &&
+            await inspect(child, record.Id, record.Work.Definition.Name, false, cancellationToken, null) == WorkflowClaimStatus.ParentCanceled)
         {
             return WorkActionOutcome.Invalid(action, record.ToSnapshot(),
-                [WorkMessage.Error("workable.concurrency.capacity_reached", "The execution group is full.")]);
+                [WorkMessage.Error("workable.workflow.canceled", "This workflow has been canceled.")]);
+        }
+
+        if (action == WorkAction.Start && record.HasLifecycle && record.Revision == worker.Revision &&
+            record.State is WorkerState.Queued or WorkerState.Paused or WorkerState.Failed)
+        {
+            // Retaining a failure clears its SQL execution bucket. Finish that write before
+            // reserving a slot for another attempt, even if cleanup had to retry.
+            await record.FailureRetention.WaitAsync(cancellationToken);
+            if (!await record.ReserveExecution(cancellationToken))
+            {
+                return WorkActionOutcome.Invalid(action, record.ToSnapshot(),
+                    [WorkMessage.Error("workable.concurrency.capacity_reached", "The execution group is full.")]);
+            }
         }
 
         var decision = action is WorkAction.Approve or WorkAction.Reject or WorkAction.Resolve ||
@@ -756,7 +807,7 @@ internal sealed class WorkerOperations :
                 await record.Commit(record.Recovery with
                 {
                     State = state, Revision = record.Revision, Sequence = record.StateSequence, DueAt = null,
-                    Retry = action == WorkAction.Start ? 0 : record.Recovery.Retry,
+                    Retry = action == WorkAction.Push ? record.Recovery.Retry : 0,
                 }, null, action.ToString(), CancellationToken.None, this.GetSystemExecutionLifetimeToken());
             }
             catch when (!fromDeadline)
@@ -774,7 +825,7 @@ internal sealed class WorkerOperations :
             var guardRetention = action is not (WorkAction.Purge or WorkAction.Start) && record.IsFinal;
             if (guardRetention)
             {
-                this.finalizationInProgress[record.Id] = 0;
+                this.BeginFinalization(record);
                 this.retention.Schedule(record);
             }
 
@@ -789,7 +840,9 @@ internal sealed class WorkerOperations :
                 if (action != WorkAction.Purge)
                 {
                     this.SynchronizeWorkerIfTracked(record);
-                    if (ShouldSignalCurrentCompletion(action))
+                    // A running pause completes through the executor after cleanup. An immediate
+                    // pause (including a deferred start) has no such completion to wait for.
+                    if (outcome.Worker!.State != WorkerState.Pausing)
                     {
                         record.SignalCurrentCompletion();
                     }
@@ -803,7 +856,7 @@ internal sealed class WorkerOperations :
             {
                 if (guardRetention)
                 {
-                    this.finalizationInProgress.TryRemove(record.Id, out _);
+                    this.EndFinalization(record);
                     this.retention.Schedule(record);
                 }
             }
@@ -826,9 +879,6 @@ internal sealed class WorkerOperations :
             this.ScheduleStart(record);
         }
     }
-
-    private static bool ShouldSignalCurrentCompletion(WorkAction action)
-        => action != WorkAction.Pause;
 
     private static WorkRequestContext CreateStoredActionRequestContext(
         WorkRequestContext requestContext,
@@ -867,7 +917,7 @@ internal sealed class WorkerOperations :
         }
 
         WorkActionOutcome outcome;
-        var stoppedRecurrence = false;
+        WorkCompletionStatus? stoppedRecurrence = null;
         await record.LifecycleLock.WaitAsync(cancellationToken);
         try
         {
@@ -875,12 +925,12 @@ internal sealed class WorkerOperations :
             if (outcome.IsAccepted && record.HasLifecycle)
             {
                 // Restored waits have a deadline task instead of a live recurrence loop.
-                stoppedRecurrence = record.HasRecoveredDelay && record.State == WorkerState.Waiting &&
+                var stop = record.HasRecoveredDelay && record.State == WorkerState.Waiting &&
                     !record.Configuration.Recurrence.IsEnabled;
-                await record.SaveConfiguration(stoppedRecurrence);
-                if (stoppedRecurrence)
+                await record.SaveConfiguration(stop);
+                if (stop)
                 {
-                    record.CompleteStoppedRecurrence();
+                    stoppedRecurrence = record.CompleteStoppedRecurrence();
                     outcome = outcome with { Worker = record.ToSnapshot() };
                 }
             }
@@ -897,9 +947,9 @@ internal sealed class WorkerOperations :
 
         var storedRequestContext = requestContext.WithoutAuthorization();
         record.RecordReconfigurationHistory(changes, outcome, storedRequestContext);
-        if (stoppedRecurrence)
+        if (stoppedRecurrence is { } status)
         {
-            this.workerEvents.CompletionRecorded(record, WorkCompletionStatus.Completed);
+            this.workerEvents.CompletionRecorded(record, status);
             await this.FinalizeRecoveredWorker(record);
         }
         if (outcome.IsAccepted)
@@ -1021,7 +1071,7 @@ internal sealed class WorkerOperations :
     {
         if (reason == WorkInterruptionReason.LeaseLost && worker.State == WorkerState.Failed)
         {
-            this.ForgetFailedWorkerAfterLeaseLoss(worker);
+            this.ForgetWorkerAfterLeaseLoss(worker);
             return;
         }
 
@@ -1031,13 +1081,14 @@ internal sealed class WorkerOperations :
         }
     }
 
-    private void ForgetFailedWorkerAfterLeaseLoss(WorkerRecord worker)
+    private void ForgetWorkerAfterLeaseLoss(WorkerRecord worker)
     {
-        if (!this.TryRemoveWorker(worker.Id, out _))
+        if (!this.workers.TryRemove(new KeyValuePair<WorkerId, WorkerRecord>(worker.Id, worker)))
         {
             return;
         }
 
+        this.UntrackWorkerCount(worker.Id);
         this.failedWorkerAutoCancel.Forget(worker.Id);
         this.retention.Forget(worker.Id);
         this.concurrency.Forget(worker);
@@ -1065,13 +1116,17 @@ internal sealed class WorkerOperations :
             return false;
         }
 
+        this.UntrackWorkerCount(workerId);
+        return true;
+    }
+
+    private void UntrackWorkerCount(WorkerId workerId)
+    {
         Interlocked.Decrement(ref this.workerCount);
         if (this.finalCapacityWorkers.TryRemove(workerId, out _))
         {
             Interlocked.Decrement(ref this.finalWorkerCount);
         }
-
-        return true;
     }
 
     private long GetNonFinalWorkerCount()
@@ -1312,12 +1367,40 @@ internal sealed class WorkerOperations :
         this.ScheduleConcurrencyDrain(worker.Work.Definition.Id);
     }
 
+    private void BeginFinalization(WorkerRecord worker)
+    {
+        if (worker.WorkflowProvenance is not null)
+        {
+            lock (this.lifecycleSync)
+            {
+                this.workflowFinalizations++;
+            }
+        }
+        this.finalizationInProgress[worker.Id] = 0;
+    }
+
+    private void EndFinalization(WorkerRecord worker)
+    {
+        this.finalizationInProgress.TryRemove(worker.Id, out _);
+        if (worker.WorkflowProvenance is not null)
+        {
+            lock (this.lifecycleSync)
+            {
+                if (--this.workflowFinalizations == 0)
+                {
+                    this.workflowFinalizationsDrained?.TrySetResult();
+                    this.workflowFinalizationsDrained = null;
+                }
+            }
+        }
+    }
+
     private async Task HandleWorkerExecutionCompleted(WorkerRecord worker, CancellationToken cancellationToken)
     {
         var guardRetention = worker.IsFinal;
         if (guardRetention)
         {
-            this.finalizationInProgress[worker.Id] = 0;
+            this.BeginFinalization(worker);
             this.retention.Schedule(worker);
         }
 
@@ -1327,7 +1410,24 @@ internal sealed class WorkerOperations :
             this.concurrency.Synchronize(worker);
             this.TrackFinalWorkerForCapacity(worker);
 
-            this.persistence.SynchronizeWorkerState(worker);
+            if (worker.HasLifecycle && worker.State == WorkerState.Failed)
+            {
+                // Serialize registration of the pending write with a concurrent Start.
+                // SynchronizeWorkerState rechecks the state after acquiring the lock.
+                await worker.LifecycleLock.WaitAsync(CancellationToken.None);
+                try
+                {
+                    this.persistence.SynchronizeWorkerState(worker);
+                }
+                finally
+                {
+                    worker.LifecycleLock.Release();
+                }
+            }
+            else
+            {
+                this.persistence.SynchronizeWorkerState(worker);
+            }
             this.SynchronizeFailedWorkerAutoCancel(worker);
 
             this.ScheduleConcurrencyDrain(worker.Work.Definition.Id);
@@ -1336,7 +1436,7 @@ internal sealed class WorkerOperations :
         {
             if (guardRetention)
             {
-                this.finalizationInProgress.TryRemove(worker.Id, out _);
+                this.EndFinalization(worker);
                 this.retention.Schedule(worker);
             }
         }
@@ -1372,7 +1472,7 @@ internal sealed class WorkerOperations :
         this.failedWorkerAutoCancel.Forget(worker.Id);
     }
 
-    private int AutoCancelFailedWorkers(IReadOnlyList<FailedWorkerAutoCancelSchedule> schedules)
+    internal int AutoCancelFailedWorkers(IReadOnlyList<FailedWorkerAutoCancelSchedule> schedules)
     {
         if (schedules.Count == 0)
         {
@@ -1396,7 +1496,7 @@ internal sealed class WorkerOperations :
             var guardRetention = worker.IsFinal;
             if (guardRetention)
             {
-                this.finalizationInProgress[worker.Id] = 0;
+                this.BeginFinalization(worker);
                 this.retention.Schedule(worker);
             }
 
@@ -1407,10 +1507,7 @@ internal sealed class WorkerOperations :
                     .GetResult();
                 this.HandleAcceptedWorkerChange(worker, WorkAction.Cancel);
                 this.SynchronizeWorkerIfTracked(worker);
-                if (ShouldSignalCurrentCompletion(WorkAction.Cancel))
-                {
-                    worker.SignalCurrentCompletion();
-                }
+                worker.SignalCurrentCompletion();
 
                 this.workerEvents.ActionApplied(worker, outcome, requestContext);
                 autoCanceledCount++;
@@ -1419,7 +1516,7 @@ internal sealed class WorkerOperations :
             {
                 if (guardRetention)
                 {
-                    this.finalizationInProgress.TryRemove(worker.Id, out _);
+                    this.EndFinalization(worker);
                     this.retention.Schedule(worker);
                 }
             }
@@ -1455,7 +1552,7 @@ internal sealed class WorkerOperations :
 
             if (this.ShouldRetryWorkflowChildFinalization(worker))
             {
-                this.finalizationInProgress[worker.Id] = 0;
+                this.BeginFinalization(worker);
                 try
                 {
                     this.ObserveWorkflowChildFinalization(worker, CancellationToken.None)
@@ -1478,7 +1575,7 @@ internal sealed class WorkerOperations :
                 }
                 finally
                 {
-                    this.finalizationInProgress.TryRemove(worker.Id, out _);
+                    this.EndFinalization(worker);
                 }
 
                 // Give worker-state persistence a full retention interval to settle before purging.
@@ -1581,7 +1678,23 @@ internal sealed class WorkerOperations :
             return;
         }
 
-        await this.workflowChildFinalizationObserver(snapshot, cancellationToken);
+        // CompleteDurably already checked the lease and deleted the queue row
+        // in the successful executor's transaction. Cancellation still needs a fence.
+        var lease = snapshot.State == WorkerState.Completed && worker.Configuration.Coordination.Durability.CompleteDurably
+            ? null
+            : worker.LifecycleLease;
+        try
+        {
+            await this.workflowChildFinalizationObserver(snapshot, cancellationToken, lease, worker.HasCommittedWorkflowReceipt);
+        }
+        catch (WorkQueueDurabilityLeaseLostException error) when (lease is not null && error.Leases.Contains(lease))
+        {
+            // No durable receipt and no authority to delete the row. Stop renewing
+            // this exact lease so another owner can recover it after expiry.
+            this.persistence.HandleLostLeases(error);
+            this.ForgetWorkerAfterLeaseLoss(worker);
+            throw;
+        }
     }
 
     private async Task ObserveWorkflowChildPurged(WorkerRecord worker, CancellationToken cancellationToken)
@@ -1722,6 +1835,30 @@ internal sealed class WorkerOperations :
         return Task.CompletedTask;
     }
 
+    // Suspended, delayed and retained workers may renew forever without entering
+    // an executor. Keep parent reads independent of renewal and its deadlines.
+    private async Task WatchWorkflowCancellations(InspectWorkflowClaim inspect, CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(token) && this.acceptingWork)
+            {
+                await this.persistence.CheckWorkflowCancellations(inspect, this.CancelWorkflowChild, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            this.logger.LogDebug("Stopped monitoring workflow cancellations during shutdown.");
+        }
+    }
+
+    private Task CancelWorkflowChild(WorkerRecord worker, CancellationToken token)
+        => this.acceptingWork
+            ? this.ApplyAction(worker.ToSnapshot().Version, new WorkerActionRequest(WorkAction.Cancel, "Workflow canceled"),
+                WorkRequestContext.Create(WorkInvocationChannel.InProcess), token)
+            : Task.CompletedTask;
+
     private void ScheduleExpiry(WorkerRecord worker)
     {
         if (worker.Recovery.Suspension?.ExpiresAt is not null)
@@ -1737,12 +1874,12 @@ internal sealed class WorkerOperations :
         var changed = worker.WatchDeadline(expected);
         try
         {
-            while (due > DateTimeOffset.UtcNow)
+            while (due > worker.DeadlineClock.GetUtcNow())
             {
-                var delay = TimeSpan.FromMilliseconds(Math.Clamp((due.Value - DateTimeOffset.UtcNow).TotalMilliseconds, 1, 86400000));
+                var delay = TimeSpan.FromMilliseconds(Math.Clamp((due.Value - worker.DeadlineClock.GetUtcNow()).TotalMilliseconds, 1, 86400000));
                 try
                 {
-                    await changed.WaitAsync(delay, token);
+                    await changed.WaitAsync(delay, worker.DeadlineClock, token);
                     return;
                 }
                 catch (TimeoutException)

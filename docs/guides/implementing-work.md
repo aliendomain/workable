@@ -230,7 +230,7 @@ await context.CompleteDurably(transaction, cancellationToken);
 
 If durable completion is enabled and executor code returns success without calling `CompleteDurably(...)`, Workable fails the execution intentionally.
 
-See [Queue Durability Configuration](configuration/queue-durability.md) for the full durable-completion flow.
+For a transactional workflow child, supply the result before commit if you need output or messages. This is mandatory when another step consumes the output through `DispatchEach`. See [transactional workflow results](configuration/queue-durability.md#transactional-workflow-results) for the SQL Server overload and recovery behavior.
 
 ## Returning Results
 

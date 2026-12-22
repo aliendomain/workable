@@ -80,7 +80,7 @@ public interface IWorkflowBuilder
         Action<IWorkflowParallelBuilder> configure);
 
     /// <summary>
-    /// Adds a join step that waits for earlier parallel branches to settle.
+    /// Waits for outstanding child work in the current branch or, at the top level, across the workflow.
     /// </summary>
     /// <param name="stepName">The stable workflow-local step name.</param>
     /// <returns>The same builder so additional steps can be chained.</returns>

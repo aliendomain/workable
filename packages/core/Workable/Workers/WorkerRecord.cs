@@ -23,6 +23,7 @@ internal sealed partial class WorkerRecord(
 {
     private readonly Lock sync = new();
     private CancellationTokenSource? executionCancellation;
+    private Task? trackedExecution;
     private TaskCompletionSource<WorkerSnapshot> started = CreateSnapshotSource();
     private TaskCompletionSource<WorkCompletion> completion = CreateCompletionSource();
     private TaskCompletionSource recurrenceWaitSignal = CreateSignalSource();
@@ -76,6 +77,30 @@ internal sealed partial class WorkerRecord(
     public WorkOrigin Origin => this.RequestContext.Origin;
 
     public WorkflowProvenance? WorkflowProvenance { get; } = workflowProvenance;
+
+    private bool completingWorkflowChild;
+    internal Func<Task<WorkExecutionResult?>>? ResolveWorkflowCompletion { get; set; }
+    internal bool HasCommittedWorkflowReceipt { get; set; }
+
+    internal void BeginWorkflowCompletion()
+    {
+        lock (this.sync)
+        {
+            if (this.State != WorkerState.Running)
+                throw new OperationCanceledException("The workflow child is no longer running.");
+            if (this.completingWorkflowChild)
+                throw new InvalidOperationException("Workflow completion is already in progress.");
+            this.completingWorkflowChild = true;
+        }
+    }
+
+    internal void AbandonWorkflowCompletion()
+    {
+        lock (this.sync)
+        {
+            this.completingWorkflowChild = false;
+        }
+    }
 
     public IReadOnlySet<WorkIdentifier> Identifiers
     {
@@ -153,6 +178,27 @@ internal sealed partial class WorkerRecord(
                 ?? throw new InvalidOperationException("The worker does not have an executing iteration.");
             return new WorkerIterationReference(this.Id, iteration.Sequence);
         }
+    }
+
+    internal bool CanReclaimAfterLeaseLoss
+    {
+        get
+        {
+            lock (this.sync)
+            {
+                return this.State == WorkerState.Interrupted &&
+                    this.interruptionReason == WorkInterruptionReason.LeaseLost &&
+                    this.completion.Task.IsCompleted && this.trackedExecution is not { IsCompleted: false };
+            }
+        }
+    }
+
+    // Called before the recovered record is published. A handle from the
+    // previous local execution must not be able to act on the new lease.
+    internal void AdvancePast(WorkerRecord previous)
+    {
+        this.Revision = Math.Max(this.Revision, previous.Revision + 1);
+        this.StateSequence = Math.Max(this.StateSequence, previous.StateSequence + 1);
     }
 
     public bool IsCompletionSignaled
@@ -288,6 +334,7 @@ internal sealed partial class WorkerRecord(
         TaskCompletionSource<WorkCompletion> completionToSignal;
         lock (this.sync)
         {
+            this.trackedExecution = task;
             completionToSignal = this.completion;
         }
 
@@ -500,26 +547,28 @@ internal sealed partial class WorkerRecord(
         }
     }
 
-    public WorkCompletionStatus CompleteStoppedRecurrence()
+    public WorkCompletionStatus CompleteStoppedRecurrence(CancellationToken? executionToken = null)
     {
         lock (this.sync)
         {
+            if (executionToken.HasValue && this.executionCancellation?.Token != executionToken.Value)
+            {
+                return WorkCompletionStatus.Invalid;
+            }
             if (this.State != WorkerState.Waiting)
             {
                 return WorkerStateMachine.CompletionStatusFor(this.State);
             }
 
-            var status = this.Messages.Any(message => message.Severity.IsError())
-                ? WorkCompletionStatus.Failed
-                : WorkCompletionStatus.Completed;
-            this.SetStateLocked(status == WorkCompletionStatus.Failed
-                ? WorkerState.Failed
-                : WorkerState.Completed);
+            var stopped = this.HasRecoveredDelay
+                ? StoppedRecurrenceState(this.Recovery)
+                : this.Messages.Any(message => message.Severity.IsError()) ? WorkerState.Failed : WorkerState.Completed;
+            this.SetStateLocked(stopped);
             this.nextRunAt = null;
             this.retryAttempt = null;
             this.AdvanceStateSequence();
             this.ReleaseExecutionCancellationLocked();
-            return status;
+            return WorkerStateMachine.CompletionStatusFor(stopped);
         }
     }
 
@@ -529,15 +578,20 @@ internal sealed partial class WorkerRecord(
         DateTimeOffset due;
         lock (this.sync)
         {
+            if (this.executionCancellation?.Token != cancellationToken)
+            {
+                return;
+            }
             signal = this.recurrenceWaitSignal.Task;
-            due = this.nextRunAt ?? DateTimeOffset.UtcNow + interval;
+            due = this.nextRunAt ?? this.DeadlineClock.GetUtcNow() + interval;
         }
 
         // Storage recovery can consume part or all of the delay. A push can still wake the worker early.
-        while (due > DateTimeOffset.UtcNow)
+        while (due > this.DeadlineClock.GetUtcNow())
         {
-            var remaining = Math.Clamp((due - DateTimeOffset.UtcNow).TotalMilliseconds, 1, 86400000);
-            if (await Task.WhenAny(signal, Task.Delay(TimeSpan.FromMilliseconds(remaining), cancellationToken)) == signal)
+            var remaining = Math.Clamp((due - this.DeadlineClock.GetUtcNow()).TotalMilliseconds, 1, 86400000);
+            var timer = Task.Delay(TimeSpan.FromMilliseconds(remaining), this.DeadlineClock, cancellationToken);
+            if (await Task.WhenAny(signal, timer) == signal)
             {
                 return;
             }
@@ -546,11 +600,14 @@ internal sealed partial class WorkerRecord(
         }
     }
 
-    public bool TryBeginNextRecurringIteration()
+    public bool TryBeginNextRecurringIteration(CancellationToken executionToken)
     {
         lock (this.sync)
         {
-            if (this.State is not (WorkerState.Waiting or WorkerState.Queued))
+            // Pause and restart can put the same worker back into a delay before
+            // the previous loop wakes. Only the current execution owns that delay.
+            if (this.executionCancellation?.Token != executionToken ||
+                this.State is not (WorkerState.Waiting or WorkerState.Queued))
             {
                 return false;
             }
@@ -566,11 +623,12 @@ internal sealed partial class WorkerRecord(
         }
     }
 
-    public bool TryBeginRetryIteration()
+    public bool TryBeginRetryIteration(CancellationToken executionToken)
     {
         lock (this.sync)
         {
-            if (this.State is not (WorkerState.Retrying or WorkerState.Queued))
+            if (this.executionCancellation?.Token != executionToken ||
+                this.State is not (WorkerState.Retrying or WorkerState.Queued))
             {
                 return false;
             }
@@ -580,7 +638,6 @@ internal sealed partial class WorkerRecord(
             this.Messages = [];
             this.nextRunAt = null;
             this.BeginIterationLocked();
-            this.retryAttempt = null;
             this.AdvanceStateSequence();
             return true;
         }
@@ -724,13 +781,16 @@ internal sealed partial class WorkerRecord(
 
             this.Options = options;
             this.Configuration = configuration;
-            if (!this.Configuration.Coordination.IsConcurrencyEnabled)
+            // Manual workers leave the deferred queue. If automatic start is enabled
+            // again, ScheduleEligible must make a fresh capacity reservation.
+            if (!this.Configuration.Coordination.IsConcurrencyEnabled || !this.ShouldStartAutomatically())
             {
                 this.IsStartDeferred = false;
             }
 
             this.AdvanceRevision();
-            if (changes.Recurrence is not null && !changes.Recurrence.IsEnabled)
+            // Retry backoff shares the signal, but belongs to the current occurrence.
+            if (this.State == WorkerState.Waiting && changes.Recurrence is { IsEnabled: false })
             {
                 this.SignalRecurrenceWaitLocked();
             }
@@ -799,7 +859,7 @@ internal sealed partial class WorkerRecord(
             }
 
             var autoCancelAfter = this.ResolveFailedWorkerAutoCancelDelayLocked();
-            if (autoCancelAfter is null || this.StateChangedAt + autoCancelAfter.Value > DateTimeOffset.UtcNow)
+            if (autoCancelAfter is null || this.StateChangedAt + autoCancelAfter.Value > this.DeadlineClock.GetUtcNow())
             {
                 return false;
             }
@@ -840,7 +900,8 @@ internal sealed partial class WorkerRecord(
             completionTask = this.completion.Task;
         }
 
-        await (await Task.WhenAny(startedTask, completionTask)).WaitAsync(cancellationToken);
+        var finished = await Task.WhenAny(startedTask, completionTask).WaitAsync(cancellationToken);
+        await finished;
     }
 
     public bool SignalCurrentCompletion()
@@ -1262,6 +1323,7 @@ internal sealed partial class WorkerRecord(
         this.Messages = result.Messages;
         this.RecordIterationLocked(result, transition.CompletionStatus);
         this.nextRunAt = null;
+        this.retryAttempt = null;
         this.AdvanceStateSequence();
         this.ReleaseExecutionCancellationLocked();
         return transition.CompletionStatus;
@@ -1381,6 +1443,13 @@ internal sealed partial class WorkerRecord(
         if (this.CheckRevision(action, expectedRevision) is { } conflict)
         {
             return CheckedWorkerTransition.Rejected(conflict);
+        }
+
+        if (this.completingWorkflowChild && this.State == WorkerState.Running &&
+            action is WorkAction.Pause or WorkAction.Cancel)
+        {
+            return CheckedWorkerTransition.Rejected(WorkActionOutcome.Conflict(action, this.ToSnapshotLocked(),
+                [WorkMessage.Error("workable.workflow.completing", "Transactional completion is in progress. Refresh the worker.")]));
         }
 
         var transition = WorkerStateMachine.Apply(this.State, action);
@@ -1539,6 +1608,15 @@ internal sealed partial class WorkerRecord(
 
         this.deadlineChanged?.TrySetResult();
         this.deadlineChanged = null;
+        if (this.State is WorkerState.Waiting or WorkerState.Retrying)
+        {
+            this.nextRunAt = null;
+        }
+        if (state is WorkerState.Paused or WorkerState.Canceled)
+        {
+            this.retryAttempt = null;
+            this.HasRecoveredDelay = false;
+        }
         this.State = state;
         this.StateChangedAt = DateTimeOffset.UtcNow;
     }

@@ -107,7 +107,7 @@ public sealed class WorkflowRuntimeInternalsShould
     }
 
     [Fact]
-    public async Task RecoverDurableRunsFailsAndDeletesRunsWhenTheDefinitionFingerprintDoesNotMatch()
+    public async Task RecoverDurableRunsFailsOnceAtTheStoredRevisionWhenTheDefinitionFingerprintDoesNotMatch()
     {
         var definitionId = WorkflowDefinitionId.New();
         var persistedDefinition = WorkflowDefinition.Create(
@@ -127,8 +127,8 @@ public sealed class WorkflowRuntimeInternalsShould
             "workflow-tests",
             WorkflowRunId.New(),
             persistedDefinition,
-            WorkerId.New());
-        var store = new RawWorkflowPersistenceStore([persistedRun]);
+            WorkerId.New()) with { RunRevision = 9 };
+        var store = new RawWorkflowPersistenceStore([persistedRun, persistedRun]);
         var runtime = CreateRuntime(
             catalog: new WorkflowCatalog([currentWorkflow]),
             persistenceStore: store,
@@ -145,6 +145,40 @@ public sealed class WorkflowRuntimeInternalsShould
             ?? throw new InvalidOperationException("Expected failed workflow snapshot.");
 
         Assert.Contains(snapshot.Messages, message => message.Code == "workable.workflow.definition_mismatch");
+        var write = Assert.Single(store.UpsertedRuns);
+        Assert.Equal(9, write.RunRevision);
+        Assert.Equal(WorkflowRunStatus.Failed, write.Status);
+        Assert.Empty(store.DeletedRuns);
+    }
+
+    [Theory]
+    [InlineData(WorkflowRunStatus.Completed)]
+    [InlineData(WorkflowRunStatus.Canceled)]
+    [InlineData(WorkflowRunStatus.Failed)]
+    public async Task LoadDurableRunsPreservesHistoricalFinalOutcomesAfterDefinitionChange(WorkflowRunStatus status)
+    {
+        var definition = WorkflowDefinition.Create("workflow.changed", coordination: WorkflowCoordinationConfiguration.Durable);
+        var current = CreateWorkflow(definition, Dispatch("replacement", "sample.replacement"));
+        var saved = CreatePersistedRun("workflow-tests", WorkflowRunId.New(), definition, WorkerId.New()) with
+        {
+            Status = status,
+            CompletedAt = DateTimeOffset.UtcNow,
+            RunRevision = 9,
+        };
+        var store = new RawWorkflowPersistenceStore([saved]);
+        var runtime = CreateRuntime(new WorkflowCatalog([current]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+
+        Assert.Equal(saved.RunId, Assert.Single(await runtime.LoadDurableRuns(CancellationToken.None)));
+        var run = Assert.IsType<WorkflowRunSnapshot>(runtime.Get(saved.RunId));
+        Assert.Equal(status, run.Status);
+        Assert.Equal(saved.CompletedAt, run.CompletedAt);
+        Assert.Equal(saved.Steps.Select(s => s.Name), run.Steps.Select(s => s.Name));
+        var dispatch = saved.Steps.Single(s => s.Name == "dispatch");
+        Assert.Equal(WorkflowClaimStatus.Incompatible, await runtime.InspectChildClaim(
+            new(saved.RunId, saved.DefinitionName, dispatch.Name), Assert.Single(dispatch.WorkerIds),
+            "sample.dispatch", true, CancellationToken.None));
+        Assert.Empty(store.UpsertedRuns);
         Assert.Empty(store.DeletedRuns);
     }
 
@@ -1041,14 +1075,7 @@ public sealed class WorkflowRuntimeInternalsShould
                 new("workflow-run", run.Id.Value.ToString("D")),
             },
             new WorkflowProvenance(run.Id, run.DefinitionName, "fan-out"));
-        var canceledWorker = CreateSnapshot(
-            canceledWorkerId,
-            WorkerState.Canceled,
-            new HashSet<WorkIdentifier>
-            {
-                new("workflow-run", run.Id.Value.ToString("D")),
-            },
-            new WorkflowProvenance(run.Id, run.DefinitionName, "fan-out"));
+        WorkerSnapshot? canceledWorker = null;
         var store = new RawWorkflowPersistenceStore([]);
         var runtime = CreateRuntime(
             catalog: new WorkflowCatalog([workflow]),
@@ -1072,6 +1099,21 @@ public sealed class WorkflowRuntimeInternalsShould
             }));
         GetRuns(runtime).TryAdd(run.Id, run);
 
+        // Completion can arrive before the new owner can see the sibling.
+        // Even Continue needs evidence of its final state.
+        await runtime.TryAutoResumeBlockedRunForCompletedWorker(completedWorkerId, CancellationToken.None);
+        Assert.Equal(WorkflowRunStatus.Blocked, runtime.Get(run.Id)?.Status);
+        Assert.Empty(store.UpsertedRuns);
+        Assert.Empty(GetExecutions(runtime));
+
+        canceledWorker = CreateSnapshot(
+            canceledWorkerId,
+            WorkerState.Canceled,
+            new HashSet<WorkIdentifier>
+            {
+                new("workflow-run", run.Id.Value.ToString("D")),
+            },
+            new WorkflowProvenance(run.Id, run.DefinitionName, "fan-out"));
         await runtime.TryAutoResumeBlockedRunForCompletedWorker(completedWorkerId, CancellationToken.None);
 
         if (expectedStatus == WorkflowRunStatus.Completed)
@@ -1241,6 +1283,69 @@ public sealed class WorkflowRuntimeInternalsShould
     }
 
     [Fact]
+    public async Task RecordFastChildReceiptWhenQueueAcceptanceRegistersTheChild()
+    {
+        var id = WorkerId.New();
+        var workflow = CreateWorkflow(WorkflowDefinition.Create("early-result"), Dispatch("dispatch", "sample.dispatch"));
+        WorkflowRuntime runtime = null!;
+        WorkerSnapshot? child = null;
+        var queue = new DelegateQueueService(async (_, _, _, token) =>
+        {
+            var run = Assert.Single(GetRuns(runtime).Values);
+            child = CreateSnapshot(id, WorkerState.Completed,
+                new HashSet<WorkIdentifier> { new("workflow-run", run.Id.ToString()) },
+                new WorkflowProvenance(run.Id, run.DefinitionName, "dispatch"));
+            await runtime.ObserveFinalWorkflowChild(child, token);
+            Assert.Empty(run.ToSnapshot().ChildReceipts);
+            return new TestWorkerHandle(WorkQueueOutcome.Accepted(id), id,
+                Task.FromResult(new WorkCompletion(WorkCompletionStatus.Completed, child, null, [])));
+        });
+        runtime = CreateRuntime(new WorkflowCatalog([workflow]), null, null,
+            _ => new TestWorkSystemSession(queue), _ => throw new NotSupportedException(),
+            getAuthoritativeWorker: (_, _) => Task.FromResult(child));
+        var handle = await runtime.Start(workflow.Definition.Name, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var completion = await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(WorkflowRunStatus.Completed, completion.Status);
+        Assert.Equal(id, Assert.Single(completion.Run!.ChildReceipts).WorkerId);
+        Assert.False(runtime.ShouldRetryWorkflowChildFinalization(child!));
+    }
+
+    [Fact]
+    public async Task RecordChildWhenRegistrationWinsDuringProvenanceValidation()
+    {
+        var workflow = CreateWorkflow(WorkflowDefinition.Create("registration-race"), Dispatch("dispatch", "sample.dispatch"));
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), null, null,
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        GetRuns(runtime).TryAdd(run.Id, run);
+        run.MarkStepRunning("dispatch");
+        var id = WorkerId.New();
+        // The observer has already missed the worker ID. Complete registration
+        // before it can publish the pending receipt for the executor to pick up.
+        var identifiers = new RegisterOnRead(() => run.MarkStepCompleted("dispatch", [id]))
+        {
+            new("workflow-run", run.Id.ToString()),
+        };
+        var child = CreateSnapshot(id, WorkerState.Completed, identifiers,
+            new WorkflowProvenance(run.Id, run.DefinitionName, "dispatch"));
+
+        await runtime.ObserveFinalWorkflowChild(child, CancellationToken.None);
+
+        Assert.Equal(id, Assert.Single(run.GetChildReceipts()).WorkerId);
+        Assert.False(runtime.ShouldRetryWorkflowChildFinalization(child));
+        Assert.False(runtime.ShouldKeepWorkflowChildWorker(child));
+    }
+
+    private sealed class RegisterOnRead(Action register) : HashSet<WorkIdentifier>, IReadOnlySet<WorkIdentifier>
+    {
+        IEnumerator<WorkIdentifier> IEnumerable<WorkIdentifier>.GetEnumerator()
+        {
+            register();
+            return base.GetEnumerator();
+        }
+    }
+
+    [Fact]
     public async Task RetainFastFinalChildUntilWorkflowStepRegistrationCatchesUp()
     {
         var childId = WorkerId.New();
@@ -1294,6 +1399,239 @@ public sealed class WorkflowRuntimeInternalsShould
         runtime.ClearRuns();
     }
 
+    [Theory]
+    [InlineData("success")]
+    [InlineData("unknown-workflow")]
+    [InlineData("other-run")]
+    [InlineData("other-definition")]
+    [InlineData("other-fingerprint")]
+    [InlineData("other-child")]
+    [InlineData("other-step")]
+    [InlineData("other-work")]
+    [InlineData("canceled")]
+    [InlineData("not-dispatched")]
+    [InlineData("mismatch-failure")]
+    [InlineData("other-failure")]
+    [InlineData("parent-canceled")]
+    [InlineData("canceled-wrong-work")]
+    [InlineData("canceled-other-receipt")]
+    [InlineData("canceled-other-name")]
+    [InlineData("canceled-sibling")]
+    [InlineData("canceled-receipt")]
+    [InlineData("canceled-no-revision")]
+    [InlineData("pending-cancel")]
+    [InlineData("other-system")]
+    public async Task ClassifyReclaimedChildrenByDispatchCompatibilityAndSuccessfulReceipt(string scenario)
+    {
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.runtime.reclaim", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var id = WorkerId.New();
+        run.MarkStepCompleted("dispatch", [scenario == "not-dispatched" ? WorkerId.New() : id]);
+        var receipt = new WorkflowChildReceipt(
+            scenario == "other-child" ? WorkerId.New() : id,
+            scenario == "other-step" ? "other" : "dispatch",
+            scenario == "other-work" ? "other" : "sample.dispatch",
+            scenario == "canceled" ? WorkerState.Canceled : WorkerState.Completed,
+            DateTimeOffset.UtcNow, [], null);
+        var saved = run.ToPersistenceRecord("workflow-tests") with { ChildReceipts = [receipt], RunRevision = 2 };
+        saved = scenario switch
+        {
+            "mismatch-failure" or "other-failure" => saved with
+            {
+                Status = WorkflowRunStatus.Failed,
+                Messages = [WorkMessage.Error(scenario == "mismatch-failure" ? "workable.workflow.definition_mismatch" : "other", "Stopped.")],
+                ChildReceipts = [],
+            },
+            "other-definition" => saved with { DefinitionName = "other" },
+            "other-system" => saved with { WorkSystemName = "another-host" },
+            "parent-canceled" or "canceled-wrong-work" => saved with { Status = WorkflowRunStatus.Canceled, ChildReceipts = [] },
+            "canceled-sibling" => saved with { Status = WorkflowRunStatus.Canceled, ChildReceipts = [receipt with { WorkerId = WorkerId.New() }] },
+            "canceled-other-name" => saved with { Status = WorkflowRunStatus.Canceled, ChildReceipts = [receipt with { State = WorkerState.Canceled, DefinitionName = "other" }] },
+            "canceled-other-receipt" or "canceled-receipt" => saved with
+            {
+                Status = WorkflowRunStatus.Canceled,
+                ChildReceipts = [receipt with { State = WorkerState.Canceled, StepName = scenario == "canceled-receipt" ? "dispatch" : "other" }],
+            },
+            "canceled-no-revision" => saved with { Status = WorkflowRunStatus.Canceled, RunRevision = null, ChildReceipts = [] },
+            "pending-cancel" => saved with { PendingControlAction = "Cancel", ChildReceipts = [] },
+            "other-fingerprint" => saved with { DefinitionFingerprint = "other" },
+            "other-run" => saved with { RunId = WorkflowRunId.New() },
+            _ => saved,
+        };
+        var store = new RawWorkflowPersistenceStore([saved], _ => throw new NotSupportedException());
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        var entry = new WorkQueueDurabilityEntry(new WorkQueueDurabilityLease(id, "peer", "lease"),
+            scenario == "canceled-wrong-work" ? "another" : "sample.dispatch", null, WorkerOptions.Default, WorkConfiguration.Default, saved.RequestContext, saved.CreatedAt)
+        {
+            WorkflowProvenance = new WorkflowProvenance(run.Id,
+                scenario == "unknown-workflow" ? "other" : run.DefinitionName, "dispatch"),
+        };
+        var expected = scenario switch
+        {
+            "success" => WorkflowClaimStatus.AlreadyCompleted,
+            "unknown-workflow" or "other-run" or "other-definition" or "other-fingerprint" or
+                "not-dispatched" or "mismatch-failure" or "canceled-wrong-work" or "pending-cancel" or
+                "canceled-other-receipt" or "canceled-other-name" or "canceled-no-revision" or "other-system" => WorkflowClaimStatus.Incompatible,
+            "parent-canceled" or "canceled-receipt" or "canceled-sibling" => WorkflowClaimStatus.ParentCanceled,
+            _ => WorkflowClaimStatus.Compatible,
+        };
+        Assert.Equal(expected, await runtime.InspectChildClaim(entry.WorkflowProvenance, id, entry.DefinitionName, false, CancellationToken.None));
+        Assert.Null(runtime.Get(run.Id));
+        Assert.Empty(store.UpsertedRuns);
+    }
+
+    [Theory]
+    [InlineData("match")]
+    [InlineData("fingerprint")]
+    [InlineData("identifier")]
+    [InlineData("different-worker")]
+    [InlineData("different-step")]
+    [InlineData("lease")]
+    [InlineData("unversioned")]
+    [InlineData("conflict")]
+    [InlineData("unavailable")]
+    public async Task RemoteChildCanPublishOnlyItsOwnLeasedResultWithoutAdoptingTheParent(string scenario)
+    {
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.runtime.remote", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"), new JoinWorkflowStepDefinition("ready"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var id = WorkerId.New();
+        run.MarkStepCompleted("dispatch", [scenario == "different-worker" ? WorkerId.New() : id]);
+        var saved = run.ToPersistenceRecord("workflow-tests") with { RunRevision = scenario == "unversioned" ? null : 3 };
+        if (scenario == "fingerprint") saved = saved with { DefinitionFingerprint = "old" };
+        var attempts = 0;
+        var store = new RawWorkflowPersistenceStore([saved], _ =>
+        {
+            if (++attempts == 1)
+            {
+                if (scenario == "conflict") throw new WorkflowPersistenceConflictException(run.Id);
+                if (scenario == "unavailable")
+                    throw new WorkPersistenceStoreUnavailableException("Receipt unavailable", new TimeoutException());
+            }
+            return Task.CompletedTask;
+        });
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        var child = CreateSnapshot(id, WorkerState.Completed,
+            new HashSet<WorkIdentifier> { new("workflow-run", scenario == "identifier" ? "bad" : run.Id.ToString()) },
+            new WorkflowProvenance(run.Id, run.DefinitionName, scenario == "different-step" ? "ready" : "dispatch"));
+        var lease = new WorkQueueDurabilityLease(scenario == "lease" ? WorkerId.New() : id, "peer", "lease");
+        var publication = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None, lease);
+        if (scenario is not ("match" or "unavailable"))
+        {
+            var rejected = await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => publication);
+            Assert.Equal(lease, Assert.Single(rejected.Leases));
+            Assert.Null(runtime.Get(run.Id));
+            if (scenario == "conflict")
+            {
+                Assert.Single(store.UpsertedRuns);
+                Assert.Equal(2, store.ListCalls);
+            }
+            else Assert.Empty(store.UpsertedRuns);
+            return;
+        }
+
+        await publication;
+        Assert.Null(runtime.Get(run.Id));
+        if (scenario == "unavailable")
+        {
+            Assert.Equal(3, store.ListCalls);
+            Assert.Equal(2, store.UpsertedRuns.Count);
+            Assert.Equal(store.UpsertedRuns[0].ChildReceipts, store.UpsertedRuns[1].ChildReceipts);
+            Assert.Equal(store.UpsertedRuns[0].ReceiptLeases, store.UpsertedRuns[1].ReceiptLeases);
+        }
+        else Assert.Single(store.UpsertedRuns);
+        var written = store.UpsertedRuns.Last();
+        Assert.Equal(3, written.RunRevision);
+        Assert.Equal(saved.Steps, written.Steps);
+        Assert.Equal(saved.Status, written.Status);
+        Assert.Equal(lease, Assert.Single(written.ReceiptLeases));
+        Assert.Equal(id, Assert.Single(written.ChildReceipts).WorkerId);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconcileRunningJoinOnlyWhenTheRemovedMemberHasASavedSuccess(bool removeUnfinished)
+    {
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.runtime.siblings", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"), new JoinWorkflowStepDefinition("ready"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var mine = WorkerId.New();
+        var peer = WorkerId.New();
+        run.MarkStepCompleted("dispatch", [mine, peer]);
+        run.MarkStepRunning("ready", [mine, peer]);
+        var original = run.ToPersistenceRecord("workflow-tests");
+        var saved = original with
+        {
+            RunRevision = 1,
+            Steps = [original.Steps[0], original.Steps[1] with { WorkerIds = [removeUnfinished ? peer : mine] }],
+            ChildReceipts = [new WorkflowChildReceipt(peer, "dispatch", "sample.dispatch", WorkerState.Completed,
+                DateTimeOffset.UtcNow, [], WorkOutput.FromValue("peer result"))],
+        };
+        var store = new RawWorkflowPersistenceStore([saved], row => row.RunRevision == 0
+            ? throw new WorkflowPersistenceConflictException(run.Id) : Task.CompletedTask);
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        GetRuns(runtime).TryAdd(run.Id, run);
+        var child = CreateSnapshot(mine, WorkerState.Completed,
+            workflowProvenance: new WorkflowProvenance(run.Id, run.DefinitionName, "dispatch"));
+        var write = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None,
+            new WorkQueueDurabilityLease(mine, "local", "lease"));
+        if (removeUnfinished)
+        {
+            await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => write);
+            Assert.Single(store.UpsertedRuns);
+            Assert.Null(runtime.Get(run.Id));
+            return;
+        }
+
+        await write;
+        Assert.Equal(2, store.UpsertedRuns.Count);
+        var committed = store.UpsertedRuns.Last();
+        Assert.Equal(1, committed.RunRevision);
+        Assert.Equal(mine, Assert.Single(committed.Steps[1].WorkerIds));
+        Assert.Equal(2, committed.ChildReceipts.Count);
+        Assert.True(run.TryGetChildReceipt(peer, out var imported));
+        Assert.Equal("peer result", imported.Output!.ToValue<string>());
+        Assert.Empty(run.ToPersistenceRecord("workflow-tests").ReceiptLeases);
+    }
+
+    [Fact]
+    public async Task LosingAReceiptWriteRetiresTheLocalRunAndFaultsItsWaiter()
+    {
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.runtime.conflict", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var id = WorkerId.New();
+        run.MarkStepCompleted("dispatch", [id]);
+        var conflict = new WorkflowPersistenceConflictException(run.Id);
+        var store = new RawWorkflowPersistenceStore([], _ => throw conflict);
+        var runtime = CreateRuntime(
+            new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        GetRuns(runtime).TryAdd(run.Id, run);
+        var child = CreateSnapshot(id, WorkerState.Completed,
+            workflowProvenance: new WorkflowProvenance(run.Id, run.DefinitionName, "dispatch"));
+        var lease = new WorkQueueDurabilityLease(id, "old", "lease");
+        var waiting = run.WaitForCompletion();
+
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() =>
+            runtime.ObserveFinalWorkflowChild(child, CancellationToken.None, lease));
+
+        Assert.Same(conflict, await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(
+            () => waiting.WaitAsync(TimeSpan.FromSeconds(1))));
+        Assert.Null(runtime.Get(run.Id));
+        Assert.Equal(lease, Assert.Single(Assert.Single(store.UpsertedRuns).ReceiptLeases));
+        Assert.False(runtime.ShouldRetryWorkflowChildFinalization(child));
+    }
+
     [Fact]
     public async Task AwaitInFlightDurableReceiptPersistenceForDuplicateObservation()
     {
@@ -1312,8 +1650,11 @@ public sealed class WorkflowRuntimeInternalsShould
                 writeEntered.TrySetResult();
                 await releaseWrite.Task;
             });
+        var other = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.other", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("dispatch", "sample.dispatch"));
         var runtime = CreateRuntime(
-            catalog: new WorkflowCatalog([workflow]),
+            catalog: new WorkflowCatalog([workflow, other]),
             persistenceStore: store,
             systemName: "workflow-tests",
             createSession: _ => throw new NotSupportedException(),
@@ -1332,16 +1673,33 @@ public sealed class WorkflowRuntimeInternalsShould
             },
             new WorkflowProvenance(run.Id, run.DefinitionName, "dispatch"));
 
-        var firstObservation = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None);
+        var lease = new WorkQueueDurabilityLease(childId, "current", "lease");
+        var firstObservation = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None, lease);
         await writeEntered.Task.WaitAsync(TimeSpan.FromSeconds(1));
         var duplicateObservation = runtime.ObserveFinalWorkflowChild(child, CancellationToken.None);
 
         Assert.False(duplicateObservation.IsCompleted);
+        var provenance = child.WorkflowProvenance!;
+        Assert.Equal(lease, Assert.Single(run.ToPersistenceRecord("workflow-tests").ReceiptLeases));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance, childId, child.DefinitionName));
         releaseWrite.TrySetResult();
         await Task.WhenAll(firstObservation, duplicateObservation).WaitAsync(TimeSpan.FromSeconds(1));
 
         var persisted = Assert.Single(store.UpsertedRuns);
         Assert.Contains(persisted.ChildReceipts, receipt => receipt.WorkerId == childId);
+        Assert.Equal(lease, Assert.Single(persisted.ReceiptLeases));
+        Assert.Empty(run.ToPersistenceRecord("workflow-tests").ReceiptLeases);
+        Assert.True(runtime.HasSuccessfulReceipt(provenance, childId, child.DefinitionName));
+        Assert.Equal(WorkflowClaimStatus.AlreadyCompleted,
+            await runtime.InspectChildClaim(provenance, childId, child.DefinitionName, false, CancellationToken.None));
+        Assert.Equal(WorkflowClaimStatus.Incompatible, await runtime.InspectChildClaim(
+            provenance with { DefinitionName = other.Definition.Name }, childId,
+            child.DefinitionName, false, CancellationToken.None));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance with { RunId = WorkflowRunId.New() }, childId, child.DefinitionName));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance with { DefinitionName = "other" }, childId, child.DefinitionName));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance with { StepName = "other" }, childId, child.DefinitionName));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance, WorkerId.New(), child.DefinitionName));
+        Assert.False(runtime.HasSuccessfulReceipt(provenance, childId, "other"));
     }
 
     [Fact]
@@ -1446,6 +1804,7 @@ public sealed class WorkflowRuntimeInternalsShould
             runtime.ObserveFinalWorkflowChild(child, CancellationToken.None));
 
         Assert.Equal("receipt persistence failed", exception.Message);
+        Assert.False(runtime.HasSuccessfulReceipt(child.WorkflowProvenance!, childId, child.DefinitionName));
         Assert.True(runtime.ShouldKeepWorkflowChildWorker(child));
         Assert.True(runtime.ShouldRetryWorkflowChildFinalization(child));
 
@@ -1722,6 +2081,104 @@ public sealed class WorkflowRuntimeInternalsShould
 
         runtime.CancelExecutionLifetime();
         await runtime.WaitForExecutions(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(1));
+    }
+
+    [Theory]
+    [InlineData("Cancel", true, WorkflowRunStatus.Canceled)]
+    [InlineData("Pause", true, WorkflowRunStatus.Paused)]
+    [InlineData("Cancel", false, WorkflowRunStatus.Completed)]
+    [InlineData("Pause", false, WorkflowRunStatus.Completed)]
+    [InlineData("Cancel", true, WorkflowRunStatus.Canceled, true)]
+    public async Task SerializeParentActionWithLastChildObservation(string actionName, bool controlFirst,
+        WorkflowRunStatus expected, bool remoteCleanup = false)
+    {
+        var action = Enum.Parse<WorkflowAction>(actionName);
+        var writeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWrite = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource<WorkerSnapshot?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var id = WorkerId.New();
+        var dispatches = 0;
+        var workflow = CreateWorkflow(WorkflowDefinition.Create("parent-action",
+            coordination: WorkflowCoordinationConfiguration.Durable), Dispatch("child", "sample.dispatch"));
+        var store = new RawWorkflowPersistenceStore([], async row =>
+        {
+            if (controlFirst ? row.PendingControlAction == actionName : row.Status == WorkflowRunStatus.Completed)
+            {
+                writeStarted.TrySetResult();
+                await releaseWrite.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+        });
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => new TestWorkSystemSession(new DelegateQueueService((_, _, _, _) =>
+            {
+                Interlocked.Increment(ref dispatches);
+                return Task.FromResult<IWorkerHandle>(new PendingWorkerHandle(id));
+            })), _ => new PendingWorkerHandle(id),
+            getAuthoritativeWorker: (_, _) =>
+            {
+                waiting.TrySetResult();
+                return finish.Task;
+            }, getRegisteredWork: CreateRegisteredWork);
+        var context = WorkRequestContext.Create(WorkInvocationChannel.InProcess);
+        var handle = await runtime.Start(workflow.Definition.Name, context);
+        var run = handle.RunId!.Value;
+        await waiting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var success = CreateSnapshot(id, WorkerState.Completed);
+        Task<WorkflowActionOutcome> request;
+        try
+        {
+            if (controlFirst)
+            {
+                request = runtime.Execute(run, action, context);
+                await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                finish.SetResult(remoteCleanup ? null : success);
+            }
+            else
+            {
+                finish.SetResult(success);
+                await writeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                request = runtime.Execute(run, action, context);
+            }
+
+            // Both operations have reached the same action gate. One is in its
+            // write, the other has produced its candidate and is waiting to commit.
+            await TestEventually.Until(() => ActionGateReferences(runtime, run) == 2,
+                "Expected the competing operation to queue behind the first write.");
+            Assert.False(request.IsCompleted);
+            Assert.False(handle.WaitForCompletion().IsCompleted);
+        }
+        finally
+        {
+            releaseWrite.TrySetResult();
+        }
+
+        Assert.Equal(controlFirst, (await request).IsAccepted);
+        await runtime.WaitForExecutions(default).WaitAsync(TimeSpan.FromSeconds(5));
+        if (remoteCleanup)
+        {
+            Assert.Null(runtime.Get(run));
+            Assert.Equal(run, Assert.Single(store.DeletedRuns));
+        }
+        else Assert.Equal(expected, runtime.Get(run)!.Status);
+        Assert.Equal(expected, store.UpsertedRuns.Last().Status);
+        Assert.Null(store.UpsertedRuns.Last().PendingControlAction);
+        if (expected == WorkflowRunStatus.Paused)
+        {
+            Assert.False(handle.WaitForCompletion().IsCompleted);
+            Assert.True((await runtime.Execute(run, WorkflowAction.Start, context)).IsAccepted);
+            expected = WorkflowRunStatus.Completed;
+        }
+        Assert.Equal(expected, (await handle.WaitForCompletion().WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        Assert.Equal(1, dispatches);
+    }
+
+    private static int ActionGateReferences(WorkflowRuntime runtime, WorkflowRunId run)
+    {
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var gates = (System.Collections.IDictionary)typeof(WorkflowRuntime).GetField("actionGates", flags)!.GetValue(runtime)!;
+        var gate = gates[run]!;
+        return (int)gate.GetType().GetProperty("References")!.GetValue(gate)!;
     }
 
     [Fact]
@@ -3176,6 +3633,132 @@ public sealed class WorkflowRuntimeInternalsShould
         Assert.Equal(WorkflowRunStatus.Canceled, runtime.Get(handle.RunId.Value)?.Status);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectUnsupportedReceiptStoreBeforeCreatingTheRun(bool transactionalFanOut)
+    {
+        var definition = WorkflowDefinition.Create("checkout", coordination: WorkflowCoordinationConfiguration.Durable);
+        var work = WorkDefinition.Create("charge", configuration: WorkConfiguration.Default with
+        {
+            Coordination = WorkCoordinationConfiguration.Default with
+            {
+                IsEnabled = true,
+                Storage = WorkCoordinationStorage.Persistent,
+                Durability = WorkQueueDurabilityConfiguration.Default with { IsEnabled = true, CompleteDurably = true },
+            },
+        });
+        var workflow = CreateWorkflow(definition, new ParallelWorkflowStepDefinition("parallel",
+        [
+            new BranchWorkflowStepDefinition("branch",
+            [
+                Dispatch("load", transactionalFanOut ? "ordinary" : "charge"),
+                new JoinWorkflowStepDefinition("ready"),
+                new DispatchEachWorkflowStepDefinition("send", new WorkflowStepReference<object?>("load"),
+                    transactionalFanOut ? work : WorkDefinition.Create("ordinary"), new WorkflowOutputSelector("/items")),
+            ]),
+        ]));
+        var store = new BlockingWorkflowPersistenceStore();
+        store.ReleaseFirstUpsert.TrySetResult();
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]), store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException(),
+            getRegisteredWork: name => name == "charge" ? new RegisteredWork(work, _ => throw new NotSupportedException(), []) : null);
+
+        var handle = await runtime.Start(definition.Name, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        Assert.False(handle.StartOutcome.IsAccepted);
+        Assert.Equal("workable.workflow.transactional_receipts_required", Assert.Single(handle.StartOutcome.Messages).Code);
+        Assert.False(store.FirstUpsertStarted.Task.IsCompleted);
+        Assert.Empty(GetRuns(runtime));
+    }
+
+    private sealed record ChildTransaction(IWorkflowPersistenceTransaction WorkflowTransaction, WorkExecutionResult? Result)
+        : IWorkflowChildCompletionTransaction;
+
+    [Theory]
+    [InlineData("local")]
+    [InlineData("remote")]
+    [InlineData("unknown")]
+    [InlineData("wrong-work")]
+    [InlineData("missing-identifier")]
+    [InlineData("failed")]
+    [InlineData("legacy-local")]
+    [InlineData("legacy-remote")]
+    [InlineData("empty")]
+    [InlineData("wrong-selector")]
+    [InlineData("not-array")]
+    [InlineData("invalid-json")]
+    [InlineData("no-transaction")]
+    [InlineData("unsupported-store")]
+    public async Task TransactionalChildStagesOnlyItsOwnSuccessfulResult(string scenario)
+    {
+        var workflow = CreateWorkflow(
+            WorkflowDefinition.Create("workflow.transactional", coordination: WorkflowCoordinationConfiguration.Durable),
+            Dispatch("load", "sample.load"),
+            new DispatchEachWorkflowStepDefinition("fan", new WorkflowStepReference<object?>("load"),
+                WorkDefinition.Create("sample.process"), new WorkflowOutputSelector("/items")));
+        var run = WorkflowRunState.Create(workflow, WorkRequestContext.Create(WorkInvocationChannel.InProcess));
+        var id = WorkerId.New();
+        run.MarkStepCompleted("load", [id]);
+        var rows = new[] { run.ToPersistenceRecord("workflow-tests") with { RunRevision = 7 } };
+        var store = new RawWorkflowPersistenceStore(rows);
+        var runtime = CreateRuntime(new WorkflowCatalog([workflow]),
+            scenario == "unsupported-store" ? new BlockingWorkflowPersistenceStore() : store, "workflow-tests",
+            _ => throw new NotSupportedException(), _ => throw new NotSupportedException());
+        if (scenario is "local" or "legacy-local")
+        {
+            await runtime.LoadDurableRuns(CancellationToken.None);
+        }
+
+        var child = new WorkflowProvenance(run.Id, scenario == "unknown" ? "missing" : run.DefinitionName, "load");
+        var worker = new WorkerRecord(id, CreateRegisteredWork(scenario == "wrong-work" ? "other" : "sample.load"),
+            scenario == "missing-identifier" ? WorkInput.Empty : WorkflowExecutionSupport.AddWorkflowRunIdentifier(null, run.Id),
+            WorkerOptions.Default, WorkConfiguration.Default, run.RequestContext, WorkerState.Running, false, [],
+            run.CreatedAt, run.CreatedAt, child);
+        await using var transaction = await store.BeginWorkflowTransaction(new("workflow-tests"));
+        var result = scenario switch
+        {
+            "legacy-local" or "legacy-remote" => null,
+            "empty" => WorkExecutionResult.Success(),
+            "wrong-selector" => WorkExecutionResult.Success(WorkOutput.FromValue(new { other = 1 })),
+            "not-array" => WorkExecutionResult.Success(WorkOutput.FromValue(new { items = 1 })),
+            "invalid-json" => WorkExecutionResult.Success(WorkOutput.FromJson("{")),
+            "failed" => WorkExecutionResult.Failure([WorkMessage.Error("error", "failed")]),
+            _ => WorkExecutionResult.Success(WorkOutput.FromValue(new { items = new[] { "a", "b" } })),
+        };
+        WorkflowReceiptPlan Prepare() => runtime.PrepareWorkflowReceipt(worker,
+            new ChildTransaction(scenario == "no-transaction" ? null! : transaction, result), CancellationToken.None);
+        if (scenario is "unknown" or "wrong-work" or "missing-identifier")
+            Assert.Throws<WorkflowPersistenceConflictException>(() => { Prepare(); });
+        else if (scenario == "unsupported-store")
+            Assert.Throws<NotSupportedException>(() => { Prepare(); });
+        else if (scenario is not ("local" or "remote"))
+            Assert.Throws<InvalidOperationException>(() => { Prepare(); });
+
+        if (scenario is not ("local" or "remote"))
+        {
+            Assert.Empty(store.UpsertedRuns);
+            Assert.False(worker.HasCommittedWorkflowReceipt);
+            return;
+        }
+
+        var plan = Prepare();
+        await plan.Stage();
+        Assert.Null(await plan.ReadCommitted());
+        var staged = Assert.Single(store.UpsertedRuns);
+        Assert.Equal(result!.Output, Assert.Single(staged.ChildReceipts).Output);
+        Assert.Empty(rows[0].ChildReceipts);
+        if (scenario == "local") Assert.Empty(GetRuns(runtime)[run.Id].GetChildReceipts());
+        rows[0] = staged with { RunRevision = 8 };
+        Assert.Equal(result.Output, (await plan.ReadCommitted())!.Output);
+        var completed = CreateSnapshot(id, WorkerState.Completed, workflowProvenance: child) with { DefinitionName = "sample.load" };
+        await runtime.ObserveFinalWorkflowChild(completed, CancellationToken.None, stagedReceipt: true);
+        Assert.Single(store.UpsertedRuns);
+        if (scenario == "local")
+            Assert.Equal(result.Output, Assert.Single(GetRuns(runtime)[run.Id].GetChildReceipts()).Output);
+        else
+            Assert.Null(runtime.Get(run.Id));
+    }
+
     private static WorkflowRuntime CreateRuntime(
         WorkflowCatalog catalog,
         IWorkPersistenceStore? persistenceStore,
@@ -3643,8 +4226,12 @@ public sealed class WorkflowRuntimeInternalsShould
 
     private sealed class RawWorkflowPersistenceStore(
         IReadOnlyList<WorkflowRunPersistenceRecord> runs,
-        Func<WorkflowRunPersistenceRecord, Task>? upsertHandler = null) : IWorkPersistenceStore
+        Func<WorkflowRunPersistenceRecord, Task>? upsertHandler = null) : ITransactionalWorkflowReceiptStore
     {
+        public Task StageWorkflowChildReceipt(WorkflowRunPersistenceRecord run,
+            IWorkflowPersistenceTransaction transaction, CancellationToken cancellationToken)
+            => this.UpsertWorkflowRun(run, transaction, cancellationToken);
+
         public int ListCalls { get; private set; }
 
         public List<WorkflowRunId> DeletedRuns { get; } = [];

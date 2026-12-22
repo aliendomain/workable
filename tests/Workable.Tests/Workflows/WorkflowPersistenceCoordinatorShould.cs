@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Workable;
 
@@ -124,8 +125,8 @@ public sealed class WorkflowPersistenceCoordinatorShould
         await coordinator.UpsertRun(run, CancellationToken.None);
         await coordinator.DeleteRun(run.RunId, CancellationToken.None);
 
-        Assert.Equal(run, Assert.Single(store.UpsertedRuns));
-        Assert.Equal(run.RunId, Assert.Single(store.DeletedRuns).RunId);
+        Assert.Equal(run with { RunRevision = 0 }, Assert.Single(store.UpsertedRuns));
+        Assert.Equal(new WorkflowPersistenceDeleteRequest(run.RunId) { RunRevision = 1 }, Assert.Single(store.DeletedRuns));
     }
 
     [Fact]
@@ -208,6 +209,648 @@ public sealed class WorkflowPersistenceCoordinatorShould
         Assert.Equal(
             [WorkflowRunStatus.Running, WorkflowRunStatus.Completed],
             store.CommittedRuns.Select(record => record.Status));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyAppendToTheParentValidatedInTheBorrowedTransaction(bool cancel)
+    {
+        var pending = PendingSiblingReceipt();
+        var receipt = pending.ChildReceipts[0];
+        var parent = pending with
+        {
+            ChildReceipts = [], ReceiptLeases = [],
+            PendingControlAction = cancel ? nameof(WorkflowAction.Cancel) : null,
+        };
+        var store = new AppendingStore { IncompleteRuns = [parent] };
+        var coordinator = new WorkflowPersistenceCoordinator(store, parent.WorkSystemName);
+        await using var tx = await store.BeginWorkflowTransaction(new(parent.WorkSystemName!));
+        var stage = coordinator.StageChildReceipt(new(parent.RunId, parent.DefinitionName, receipt.StepName),
+            parent.DefinitionFingerprint, receipt, tx, default);
+        if (cancel)
+        {
+            await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => stage);
+            Assert.Null(store.Staged);
+        }
+        else
+        {
+            await stage;
+            var staged = Assert.IsType<WorkflowChildReceipt>(store.Staged);
+            Assert.Same(receipt, staged);
+            Assert.Same(parent, store.Parent);
+            Assert.Same(tx, store.Transaction);
+        }
+        Assert.Same(tx, Assert.Single(store.WorkflowReadRequests).Transaction);
+        Assert.Empty(store.TransactionalUpserts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShareOnlyReadsThatStartAfterEverySubmittedChildCommitted(bool cancel)
+    {
+        var parent = PendingSiblingReceipt() with { ReceiptLeases = [] };
+        var ids = parent.Steps[0].WorkerIds;
+        var receipts = ids.Select(id => parent.ChildReceipts[0] with { WorkerId = id }).ToArray();
+        var rows = new[] { parent };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = rows, ReadCompletion = release.Task };
+        var coordinator = new WorkflowPersistenceCoordinator(store, parent.WorkSystemName);
+        coordinator.RestoreRevision(parent with { RunRevision = 6, ChildReceipts = [] });
+        var imported = new List<WorkerId>();
+        var retired = new List<WorkflowRunId>();
+        coordinator.SiblingCommitted += (_, receipt) => imported.Add(receipt.WorkerId);
+        coordinator.Conflict += (id, _) => retired.Add(id);
+
+        var first = coordinator.ObserveCommittedChild(parent.RunId, ids[0]);
+        Assert.Single(store.WorkflowReadRequests);
+        rows[0] = parent with
+        {
+            RunRevision = 9,
+            ChildReceipts = receipts,
+            PendingControlAction = cancel ? nameof(WorkflowAction.Cancel) : null,
+        };
+        var second = coordinator.ObserveCommittedChild(parent.RunId, ids[1]);
+        var third = coordinator.ObserveCommittedChild(parent.RunId, ids[2]);
+        release.SetResult();
+        await Task.WhenAll(first, second, third).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(2, store.WorkflowReadRequests.Count);
+        if (cancel)
+        {
+            Assert.Equal(ids[0], Assert.Single(imported));
+            Assert.Equal(parent.RunId, Assert.Single(retired));
+        }
+        else
+        {
+            Assert.Equal(ids, imported);
+            Assert.Empty(retired);
+        }
+    }
+
+    [Fact]
+    public async Task RetirePayloadAndFenceQueuedWritesAfterLosingOwnership()
+    {
+        var run = PendingSiblingReceipt();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            UpsertHandler = async (_, _) =>
+            {
+                entered.TrySetResult();
+                await release.Task;
+                throw new WorkflowPersistenceConflictException(run.RunId);
+            },
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, run.WorkSystemName);
+        coordinator.RestoreRevision(run);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var checkpoints = Assert.IsType<ConcurrentDictionary<WorkflowRunId, WorkflowRunPersistenceRecord?>>(
+            typeof(WorkflowPersistenceCoordinator).GetField("checkpoints", flags)!.GetValue(coordinator));
+        Assert.Same(run, checkpoints[run.RunId]);
+        var first = coordinator.UpsertRun(run, default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = coordinator.UpsertRun(run, default);
+        release.TrySetResult();
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => first);
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => queued);
+        // Inspect the retired entry directly. It must keep only the key as a fence.
+        Assert.Null(checkpoints[run.RunId]);
+        // A new insert at revision zero could resurrect a run deleted by the winner.
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => coordinator.DeleteRun(run.RunId, default));
+        Assert.Empty(store.DeletedRuns);
+        Assert.Single(store.UpsertedRuns);
+        coordinator.ClearRuns();
+        coordinator.RestoreRevision(run);
+        await coordinator.DeleteRun(run.RunId, default);
+        Assert.Equal(run.RunRevision, Assert.Single(store.DeletedRuns).RunRevision);
+    }
+
+    [Theory]
+    [InlineData("same")]
+    [InlineData("requester")]
+    [InlineData("cancel")]
+    [InlineData("dispatch")]
+    public async Task MergeReceiptsOnlyForTheSameAcceptedPause(string change)
+    {
+        var child = PendingSiblingReceipt();
+        var prior = child with
+        {
+            Status = WorkflowRunStatus.Running, ChildReceipts = [], ReceiptLeases = [],
+            PendingControlAction = "Pause",
+            PendingControlRequestContext = WorkRequestContext.Create(WorkInvocationChannel.InProcess),
+        };
+        var current = prior with { RunRevision = 8, ChildReceipts = child.ChildReceipts };
+        current = change switch
+        {
+            "requester" => current with { PendingControlRequestContext = null },
+            "cancel" => current with { PendingControlAction = "Cancel" },
+            "dispatch" => current with { Steps = [prior.Steps[0] with { WorkerIds = [child.ChildReceipts[0].WorkerId] }] },
+            _ => current,
+        };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [current],
+            UpsertHandler = (row, _) => row.RunRevision == 7
+                ? throw new WorkflowPersistenceConflictException(row.RunId)
+                : Task.CompletedTask,
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, prior.WorkSystemName);
+        coordinator.RestoreRevision(prior);
+        var write = coordinator.UpsertRun(prior with
+        {
+            Status = WorkflowRunStatus.Paused, PendingControlAction = null, PendingControlRequestContext = null,
+        }, default);
+        if (change != "same")
+        {
+            await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => write);
+            Assert.Single(store.UpsertedRuns);
+            return;
+        }
+
+        await write;
+        Assert.Equal(2, store.UpsertedRuns.Count);
+        var paused = store.UpsertedRuns.Last();
+        Assert.Equal(8, paused.RunRevision);
+        Assert.Equal(WorkflowRunStatus.Paused, paused.Status);
+        Assert.Null(paused.PendingControlAction);
+        Assert.Equal(child.ChildReceipts, paused.ChildReceipts);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("definition")]
+    [InlineData("graph")]
+    [InlineData("dispatch")]
+    [InlineData("unversioned")]
+    [InlineData("canceling")]
+    [InlineData("canceled")]
+    [InlineData("cancel-accepted")]
+    public async Task ForbidRemoteCleanupWithoutAReceiptOrConfirmedCancellation(string change)
+    {
+        var child = PendingSiblingReceipt();
+        var receipt = child.ChildReceipts[0];
+        var parent = child with { DefinitionFingerprint = "graph", ChildReceipts = [], ReceiptLeases = [] };
+        var current = change switch
+        {
+            "definition" => parent with { DefinitionName = "other" },
+            "graph" => parent with { DefinitionFingerprint = "changed" },
+            "dispatch" => parent with { Steps = [] },
+            "unversioned" => parent with { RunRevision = null },
+            "canceled" => parent with { Status = WorkflowRunStatus.Canceled },
+            _ => parent with { PendingControlAction = "Cancel" },
+        };
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = change == "missing" ? [] : [current] };
+        var coordinator = new WorkflowPersistenceCoordinator(store, parent.WorkSystemName);
+        var provenance = new WorkflowProvenance(parent.RunId, parent.DefinitionName, receipt.StepName);
+        var canceled = change is "canceled" or "cancel-accepted";
+        var publish = coordinator.PublishClaimedChild(provenance, "graph",
+            canceled ? receipt with { State = WorkerState.Canceled, Output = null } : receipt, child.ReceiptLeases[0]);
+        if (canceled)
+            await publish;
+        else
+        {
+            var error = await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => publish);
+            Assert.Equal(child.ReceiptLeases, error.Leases);
+        }
+        Assert.Empty(store.UpsertedRuns);
+    }
+
+    private static WorkflowRunPersistenceRecord PendingSiblingReceipt()
+    {
+        var run = CreateRun("workflow-persistence-tests", "split");
+        var workers = new[] { WorkerId.New(), WorkerId.New(), WorkerId.New() };
+        return run with
+        {
+            RunRevision = 7,
+            Status = WorkflowRunStatus.Blocked,
+            Steps = [run.Steps[0] with { WorkerIds = workers, Status = WorkflowStepRunStatus.Completed }],
+            ChildReceipts = [new WorkflowChildReceipt(workers[0], "dispatch", "item", WorkerState.Completed,
+                DateTimeOffset.UtcNow, [], WorkOutput.FromValue("local"))],
+            ReceiptLeases = [new WorkQueueDurabilityLease(workers[0], "host", "current")],
+        };
+    }
+
+    [Theory]
+    [InlineData("receipt")]
+    [InlineData("control")]
+    [InlineData("redispatch")]
+    [InlineData("restarted")]
+    [InlineData("unknown")]
+    [InlineData("overlap")]
+    [InlineData("no-progress")]
+    public async Task PreserveStagedDispatchOnlyWhenAPeerAddedIndependentReceipts(string change)
+    {
+        var local = PendingSiblingReceipt() with { Status = WorkflowRunStatus.Running };
+        var prior = local with { ChildReceipts = [], ReceiptLeases = [] };
+        var step = prior.Steps[0];
+        var peer = local.ChildReceipts[0] with { WorkerId = step.WorkerIds[1] };
+        var current = prior with { RunRevision = 8, ChildReceipts = [peer] };
+        current = change switch
+        {
+            "control" => current with { PendingControlAction = "Cancel" },
+            "redispatch" => current with { Steps = [step with { WorkerIds = [WorkerId.New(), peer.WorkerId] }] },
+            "restarted" => current with { Steps = [step with { StartedAt = step.StartedAt!.Value.AddSeconds(1) }] },
+            "unknown" => current with { ChildReceipts = [peer with { WorkerId = WorkerId.New() }] },
+            "overlap" => current with { ChildReceipts = local.ChildReceipts },
+            "no-progress" => current with { ChildReceipts = [] },
+            _ => current,
+        };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [current],
+            TransactionalWrite = row =>
+            {
+                if (row.RunRevision == 7) throw new WorkflowPersistenceConflictException(row.RunId);
+            },
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, local.WorkSystemName);
+        coordinator.RestoreRevision(prior);
+        var imported = new List<WorkflowChildReceipt>();
+        coordinator.SiblingCommitted += (_, receipt) => imported.Add(receipt);
+        var next = step with { Name = "publish", Kind = WorkflowStepKind.DispatchEach, WorkerIds = [WorkerId.New()] };
+        var write = coordinator.ExecuteTransaction(local.RunId, (tx, options, token) =>
+        {
+            store.RecordDispatch(options);
+            return coordinator.UpsertRun(local with { Steps = [step, next] }, tx, token);
+        }, CancellationToken.None);
+
+        if (change != "receipt")
+        {
+            await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => write);
+            Assert.Single(store.TransactionalUpserts);
+            Assert.Empty(store.CommittedRuns);
+            Assert.Empty(imported);
+            return;
+        }
+
+        await write;
+        var transaction = Assert.Single(store.Transactions);
+        Assert.Same(transaction, Assert.Single(store.WorkflowReadRequests).Transaction);
+        Assert.Equal(transaction.Id, Assert.Single(store.Dispatches).TransactionId);
+        Assert.Equal(2, store.TransactionalUpserts.Count);
+        var committed = Assert.Single(store.CommittedRuns);
+        Assert.Equal(8, committed.RunRevision);
+        Assert.Equal(next, committed.Steps[1]);
+        Assert.Equal(local.ReceiptLeases, committed.ReceiptLeases);
+        Assert.Equal([local.ChildReceipts[0], peer], committed.ChildReceipts);
+        Assert.Equal(peer, Assert.Single(imported));
+        await coordinator.DeleteRun(local.RunId, CancellationToken.None);
+        Assert.Equal(9, Assert.Single(store.DeletedRuns).RunRevision);
+    }
+
+    [Theory]
+    [InlineData("acknowledged")]
+    [InlineData("lease-lost")]
+    [InlineData("canceling")]
+    [InlineData("different-output")]
+    public async Task VerifyRemoteReceiptAfterAmbiguousWrite(string outcome)
+    {
+        var local = PendingSiblingReceipt();
+        var prior = local with { Status = WorkflowRunStatus.Running, ChildReceipts = [], ReceiptLeases = [] };
+        var saved = prior with { RunRevision = 8, ChildReceipts = local.ChildReceipts };
+        saved = outcome switch
+        {
+            "lease-lost" => prior,
+            "canceling" => saved with { ChildReceipts = [], PendingControlAction = "Cancel" },
+            "different-output" => saved with { ChildReceipts = [local.ChildReceipts[0] with { Output = null }] },
+            _ => saved with { Status = WorkflowRunStatus.Completed },
+        };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [saved],
+            UpsertHandler = (_, _) => throw new TimeoutException(),
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, prior.WorkSystemName);
+        var publish = coordinator.PublishRemoteReceipts(prior, local.ChildReceipts, local.ReceiptLeases);
+        if (outcome == "lease-lost")
+            await Assert.ThrowsAsync<TimeoutException>(() => publish);
+        else
+            Assert.Equal(outcome == "acknowledged", await publish);
+        Assert.Equal(local.ReceiptLeases, Assert.Single(store.UpsertedRuns).ReceiptLeases);
+        Assert.Single(store.WorkflowReadRequests);
+    }
+
+    [Theory]
+    [InlineData("commit")]
+    [InlineData("rollback")]
+    [InlineData("other-definition")]
+    [InlineData("other-fingerprint")]
+    [InlineData("other-dispatch")]
+    [InlineData("not-versioned")]
+    [InlineData("already-completed")]
+    [InlineData("canceled")]
+    [InlineData("canceling")]
+    [InlineData("canceled-other-dispatch")]
+    [InlineData("accepted-cancel")]
+    [InlineData("canceled-completed")]
+    [InlineData("failed-parent")]
+    [InlineData("missing-parent")]
+    public async Task StageTransactionalReceiptOnlyForTheCurrentDispatch(string scenario)
+    {
+        var child = PendingSiblingReceipt();
+        var receipt = child.ChildReceipts[0];
+        var provenance = new WorkflowProvenance(child.RunId, child.DefinitionName, receipt.StepName);
+        var prior = child with { ChildReceipts = [], ReceiptLeases = [] };
+        var rows = new[] { scenario switch
+        {
+            "other-definition" => prior with { DefinitionName = "other" },
+            "other-fingerprint" => prior with { DefinitionFingerprint = "other" },
+            "other-dispatch" => prior with { Steps = [] },
+            "not-versioned" => prior with { RunRevision = null },
+            "already-completed" => prior with { ChildReceipts = [receipt] },
+            "canceled" => prior with { Status = WorkflowRunStatus.Canceled },
+            "canceling" => prior with { PendingControlAction = "Cancel" },
+            "accepted-cancel" => prior with { Status = WorkflowRunStatus.Running, PendingControlAction = "Cancel" },
+            "canceled-other-dispatch" => prior with { Status = WorkflowRunStatus.Canceled, Steps = [] },
+            "canceled-completed" => prior with { Status = WorkflowRunStatus.Canceled, ChildReceipts = [receipt] },
+            "failed-parent" => prior with { Status = WorkflowRunStatus.Failed },
+            _ => prior,
+        } };
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = scenario == "missing-parent" ? [] : rows };
+        var coordinator = new WorkflowPersistenceCoordinator(store, child.WorkSystemName);
+        coordinator.RestoreRevision(prior);
+        var imported = new List<WorkflowChildReceipt>();
+        coordinator.SiblingCommitted += (_, value) => imported.Add(value);
+        await using var tx = await store.BeginWorkflowTransaction(new(child.WorkSystemName!));
+        var stage = coordinator.StageChildReceipt(provenance, child.DefinitionFingerprint, receipt, tx, CancellationToken.None);
+        if (scenario is not ("commit" or "rollback"))
+        {
+            var conflict = await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => stage);
+            Assert.Equal(scenario is "canceled" or "accepted-cancel" ? receipt.WorkerId : (WorkerId?)null, conflict.CanceledChild);
+            Assert.Empty(store.TransactionalUpserts);
+            return;
+        }
+
+        await stage;
+        Assert.Same(tx, Assert.Single(store.WorkflowReadRequests).Transaction);
+        var staged = Assert.Single(store.TransactionalUpserts);
+        Assert.Equal(Assert.Single(store.Transactions).Id, staged.TransactionId);
+        Assert.Equal(7, staged.Run.RunRevision);
+        Assert.Equal(receipt, Assert.Single(staged.Run.ChildReceipts));
+        Assert.Empty(staged.Run.ReceiptLeases);
+        Assert.Empty(imported);
+        Assert.Empty(store.CommittedRuns);
+        if (scenario == "commit")
+        {
+            await tx.Commit();
+            rows[0] = Assert.Single(store.CommittedRuns) with { RunRevision = 8 };
+            await coordinator.ObserveCommittedChild(child.RunId, receipt.WorkerId);
+            Assert.Equal(receipt, Assert.Single(imported));
+        }
+        await coordinator.DeleteRun(child.RunId, CancellationToken.None);
+        Assert.Equal(scenario == "commit" ? 8 : 7, Assert.Single(store.DeletedRuns).RunRevision);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("older")]
+    [InlineData("replacement")]
+    [InlineData("definition")]
+    [InlineData("fingerprint")]
+    [InlineData("advanced")]
+    [InlineData("no-result")]
+    [InlineData("wrong-child")]
+    [InlineData("canceled")]
+    [InlineData("lost-sibling")]
+    public async Task LateTransactionalReturnCannotClaimAnotherOwnersGraph(string change)
+    {
+        var child = PendingSiblingReceipt();
+        var receipt = child.ChildReceipts[0];
+        var sibling = receipt with { WorkerId = child.Steps[0].WorkerIds[1] };
+        var prior = child with { ChildReceipts = [sibling], ReceiptLeases = [] };
+        var saved = prior with { RunRevision = 8, ChildReceipts = [sibling, receipt] };
+        saved = change switch
+        {
+            "missing" => saved with { RunId = WorkflowRunId.New() },
+            "older" => saved with { RunRevision = 6 },
+            "replacement" => saved with { CreatedAt = saved.CreatedAt.AddSeconds(1) },
+            "definition" => saved with { DefinitionName = "new" },
+            "fingerprint" => saved with { DefinitionFingerprint = "new" },
+            "advanced" => saved with { Status = WorkflowRunStatus.Completed },
+            "no-result" => saved with { ChildReceipts = [sibling] },
+            "wrong-child" => saved with { ChildReceipts = [sibling, receipt with { StepName = "unknown" }] },
+            "canceled" => saved with { ChildReceipts = [sibling, receipt with { State = WorkerState.Canceled }] },
+            _ => saved with { ChildReceipts = [receipt] },
+        };
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = [saved] };
+        var coordinator = new WorkflowPersistenceCoordinator(store, child.WorkSystemName);
+        coordinator.RestoreRevision(prior);
+        var retired = new List<WorkflowRunId>();
+        coordinator.Conflict += (id, _) => retired.Add(id);
+        coordinator.SiblingCommitted += (_, _) => throw new InvalidOperationException("Unexpected import.");
+        await coordinator.ObserveCommittedChild(child.RunId, receipt.WorkerId);
+
+        Assert.Equal(child.RunId, Assert.Single(retired));
+        Assert.Empty(store.UpsertedRuns);
+        Assert.Empty(store.DeletedRuns);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("unversioned")]
+    [InlineData("definition")]
+    [InlineData("fingerprint")]
+    [InlineData("dispatch")]
+    [InlineData("state")]
+    [InlineData("step")]
+    [InlineData("work")]
+    [InlineData("attempt")]
+    [InlineData("output")]
+    public async Task DoNotTreatIncompatibleReadbackAsCommitOrRollback(string scenario)
+    {
+        var run = PendingSiblingReceipt();
+        var expected = run.ChildReceipts[0];
+        var provenance = new WorkflowProvenance(run.RunId, run.DefinitionName, expected.StepName);
+        var saved = scenario switch
+        {
+            "missing" => run with { RunId = WorkflowRunId.New() },
+            "unversioned" => run with { RunRevision = null },
+            "definition" => run with { DefinitionName = "other" },
+            "fingerprint" => run with { DefinitionFingerprint = "other" },
+            "dispatch" => run with { Steps = [] },
+            "state" => run with { ChildReceipts = [expected with { State = WorkerState.Canceled }] },
+            "step" => run with { ChildReceipts = [expected with { StepName = "other" }] },
+            "work" => run with { ChildReceipts = [expected with { DefinitionName = "other" }] },
+            "attempt" => run with { ChildReceipts = [expected with { CompletedAt = expected.CompletedAt.AddMinutes(1) }] },
+            _ => run with { ChildReceipts = [expected with { Output = null }] },
+        };
+        var store = new RecordingWorkflowPersistenceStore { IncompleteRuns = [saved] };
+        var coordinator = new WorkflowPersistenceCoordinator(store, run.WorkSystemName);
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() =>
+            coordinator.ReadCommittedChild(provenance, run.DefinitionFingerprint, expected));
+        Assert.Null(Assert.Single(store.WorkflowReadRequests).Transaction);
+        Assert.Empty(store.UpsertedRuns);
+    }
+
+    [Fact]
+    public async Task ReconcileTwoSuccessiveSiblingCommitsBeforePublishingTheLastOutput()
+    {
+        var local = PendingSiblingReceipt();
+        var ids = local.Steps[0].WorkerIds;
+        var saved = new[] { local with { RunId = WorkflowRunId.New() }, local with { ChildReceipts = [], ReceiptLeases = [] } };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = saved,
+            UpsertHandler = (row, _) =>
+            {
+                var count = saved[1].ChildReceipts.Count;
+                Assert.Equal(saved[1].RunRevision, row.RunRevision);
+                Assert.Equal(local.ReceiptLeases, row.ReceiptLeases);
+                if (count == 2) return Task.CompletedTask;
+
+                var sibling = local.ChildReceipts[0] with
+                {
+                    WorkerId = ids[count + 1],
+                    Output = WorkOutput.FromValue(count + 1),
+                };
+                saved[1] = saved[1] with
+                {
+                    RunRevision = saved[1].RunRevision + 1,
+                    ChildReceipts = [.. saved[1].ChildReceipts, sibling],
+                };
+                throw new WorkflowPersistenceConflictException(local.RunId);
+            },
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, local.WorkSystemName);
+        coordinator.RestoreRevision(local);
+        var imported = new List<WorkflowChildReceipt>();
+        coordinator.SiblingCommitted += (_, receipt) => imported.Add(receipt);
+        await coordinator.UpsertRunCoalesced(local.RunId, () => local, CancellationToken.None);
+
+        Assert.Equal(3, store.UpsertedRuns.Count);
+        Assert.Equal(saved[1].ChildReceipts, imported);
+        var committed = Assert.Single(store.CommittedRuns);
+        Assert.Equal(9, committed.RunRevision);
+        Assert.Equal([.. imported, local.ChildReceipts[0]], committed.ChildReceipts);
+        Assert.All(store.WorkflowReadRequests, read => Assert.Equal(local.RunId, read.RunId));
+        await coordinator.DeleteRun(local.RunId, CancellationToken.None);
+        Assert.Equal(10, Assert.Single(store.DeletedRuns).RunRevision);
+    }
+
+    [Theory]
+    [InlineData("deleted")]
+    [InlineData("unchanged")]
+    [InlineData("canceling")]
+    [InlineData("paused")]
+    [InlineData("definition")]
+    [InlineData("replacement")]
+    [InlineData("other-output")]
+    [InlineData("other-state")]
+    [InlineData("other-attempt")]
+    [InlineData("other-step")]
+    [InlineData("other-work")]
+    [InlineData("different-system")]
+    [InlineData("advanced-step")]
+    [InlineData("no-sibling")]
+    [InlineData("lost-history")]
+    [InlineData("local-control")]
+    [InlineData("peer-cancel")]
+    [InlineData("both-running")]
+    public async Task NeverRebaseAReceiptOverIncompatibleProgress(string change)
+    {
+        var local = PendingSiblingReceipt();
+        var step = local.Steps[0];
+        var receipt = local.ChildReceipts[0];
+        var other = receipt with { WorkerId = step.WorkerIds[1] };
+        var saved = local with { RunRevision = 8, ChildReceipts = [other], ReceiptLeases = [] };
+        saved = change switch
+        {
+            "deleted" => saved with { RunId = WorkflowRunId.New() },
+            "unchanged" => saved with { RunRevision = 7 },
+            "local-control" => saved with { Status = WorkflowRunStatus.Running },
+            "peer-cancel" or "both-running" => saved with { Status = WorkflowRunStatus.Running, PendingControlAction = "Cancel" },
+            "canceling" => saved with { PendingControlAction = "Cancel" },
+            "paused" => saved with { Status = WorkflowRunStatus.Paused },
+            "definition" => saved with { DefinitionFingerprint = "changed" },
+            "replacement" => saved with { Steps = [step with { WorkerIds = [WorkerId.New(), .. step.WorkerIds.Skip(1)] }] },
+            "other-output" => saved with { ChildReceipts = [other, receipt with { Output = WorkOutput.FromValue("different") }] },
+            "other-state" => saved with { ChildReceipts = [other, receipt with { State = WorkerState.Canceled }] },
+            "other-attempt" => saved with { ChildReceipts = [other, receipt with { CompletedAt = receipt.CompletedAt.AddSeconds(1) }] },
+            "other-step" => saved with { ChildReceipts = [other, receipt with { StepName = "replacement" }] },
+            "other-work" => saved with { ChildReceipts = [other, receipt with { DefinitionName = "replacement" }] },
+            "different-system" => saved with { WorkSystemName = "other" },
+            "advanced-step" => saved with { Steps = [step with { Status = WorkflowStepRunStatus.Failed }] },
+            "no-sibling" => saved with { ChildReceipts = [] },
+            _ => saved,
+        };
+        if (change == "local-control") local = local with { PendingControlAction = "Pause" };
+        if (change == "both-running") local = local with { Status = WorkflowRunStatus.Running };
+        if (change == "lost-history")
+        {
+            local = local with { ChildReceipts = [receipt, other with { WorkerId = step.WorkerIds[2] }] };
+        }
+
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [saved],
+            UpsertHandler = (_, _) => throw new WorkflowPersistenceConflictException(local.RunId),
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, local.WorkSystemName);
+        coordinator.RestoreRevision(local);
+        await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() =>
+            coordinator.UpsertRunCoalesced(local.RunId, () => local, CancellationToken.None));
+        Assert.Single(store.UpsertedRuns);
+        Assert.Empty(store.CommittedRuns);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VerifyCommittedReceiptAfterLostAcknowledgmentWithoutRepeatingTheWrite(bool peerFinished)
+    {
+        var local = PendingSiblingReceipt();
+        var saved = local with
+        {
+            RunRevision = 8,
+            Status = peerFinished ? WorkflowRunStatus.Completed : local.Status,
+            ReceiptLeases = [],
+        };
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            IncompleteRuns = [saved],
+            UpsertHandler = (_, _) => throw new WorkPersistenceStoreUnavailableException("lost acknowledgment", new TimeoutException()),
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, local.WorkSystemName);
+        coordinator.RestoreRevision(local);
+        WorkflowRunId? retired = null;
+        coordinator.Conflict += (id, _) => retired = id;
+        WorkflowRunPersistenceRecord? acknowledged = null;
+        coordinator.ReceiptsCommitted += row => acknowledged = row;
+        await coordinator.UpsertRunCoalesced(local.RunId, () => local, CancellationToken.None);
+        Assert.Single(store.UpsertedRuns);
+        Assert.Equal(local.ReceiptLeases, acknowledged!.ReceiptLeases);
+        Assert.Equal(peerFinished ? local.RunId : (WorkflowRunId?)null, retired);
+        if (!peerFinished)
+        {
+            await coordinator.DeleteRun(local.RunId, CancellationToken.None);
+            Assert.Equal(8, Assert.Single(store.DeletedRuns).RunRevision);
+        }
+    }
+
+    [Fact]
+    public async Task RollbackKeepsRecoveredRevisionForTheNextCheckpoint()
+    {
+        var store = new RecordingWorkflowPersistenceStore
+        {
+            TransactionCommitHandler = _ => throw new InvalidOperationException("rollback"),
+        };
+        var coordinator = new WorkflowPersistenceCoordinator(store, "workflow-persistence-tests");
+        var run = CreateRun("workflow-persistence-tests", "workflow.one") with { RunRevision = 7 };
+        coordinator.RestoreRevision(run);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.ExecuteTransaction(
+            run.RunId,
+            (transaction, _, token) => coordinator.UpsertRun(run, transaction, token),
+            CancellationToken.None));
+
+        Assert.Empty(store.CommittedRuns);
+        await coordinator.UpsertRunCoalesced(run.RunId, () => run, CancellationToken.None);
+        await coordinator.DeleteRun(run.RunId, CancellationToken.None);
+        Assert.Equal(7, Assert.Single(store.CommittedRuns).RunRevision);
+        Assert.Equal(8, Assert.Single(store.DeletedRuns).RunRevision);
     }
 
     [Fact]
@@ -310,7 +953,7 @@ public sealed class WorkflowPersistenceCoordinatorShould
         await Task.WhenAll(checkpoint, deletion);
 
         Assert.Equal(["upsert", "delete"], store.RunOperations);
-        Assert.Equal(run, Assert.Single(store.CommittedRuns));
+        Assert.Equal(run with { RunRevision = 0 }, Assert.Single(store.CommittedRuns));
         Assert.Equal(run.RunId, Assert.Single(store.DeletedRuns).RunId);
     }
 
@@ -455,7 +1098,7 @@ public sealed class WorkflowPersistenceCoordinatorShould
 
         await coordinator.UpsertRun(run, transaction: null, CancellationToken.None);
 
-        Assert.Equal(run, Assert.Single(store.UpsertedRuns));
+        Assert.Equal(run with { RunRevision = 0 }, Assert.Single(store.UpsertedRuns));
         Assert.Empty(store.TransactionalUpserts);
     }
 
@@ -565,8 +1208,26 @@ public sealed class WorkflowPersistenceCoordinatorShould
             [],
             []);
 
-    private sealed class RecordingWorkflowPersistenceStore : IWorkPersistenceStore
+    private sealed class AppendingStore : RecordingWorkflowPersistenceStore, IWorkflowReceiptAppender
     {
+        public WorkflowRunPersistenceRecord? Parent { get; private set; }
+        public WorkflowChildReceipt? Staged { get; private set; }
+        public IWorkflowPersistenceTransaction? Transaction { get; private set; }
+
+        public Task AppendReceipt(WorkflowRunPersistenceRecord parent, WorkflowChildReceipt receipt,
+            IWorkflowPersistenceTransaction transaction, CancellationToken token)
+        {
+            (this.Parent, this.Staged, this.Transaction) = (parent, receipt, transaction);
+            return Task.CompletedTask;
+        }
+    }
+
+    private class RecordingWorkflowPersistenceStore : ITransactionalWorkflowReceiptStore
+    {
+        public Task StageWorkflowChildReceipt(WorkflowRunPersistenceRecord run,
+            IWorkflowPersistenceTransaction transaction, CancellationToken cancellationToken)
+            => this.UpsertWorkflowRun(run, transaction, cancellationToken);
+
         public List<WorkflowPersistenceInitializationContext> WorkflowInitializations { get; } = [];
 
         public List<WorkflowPersistenceReadRequest> WorkflowReadRequests { get; } = [];
@@ -588,8 +1249,11 @@ public sealed class WorkflowPersistenceCoordinatorShould
         public ConcurrentQueue<string> RunOperations { get; } = [];
 
         public IReadOnlyList<WorkflowRunPersistenceRecord> IncompleteRuns { get; init; } = [];
+        public Task ReadCompletion { get; init; } = Task.CompletedTask;
 
         public Func<WorkflowRunPersistenceRecord, CancellationToken, Task>? UpsertHandler { get; init; }
+
+        public Action<WorkflowRunPersistenceRecord>? TransactionalWrite { get; init; }
 
         public Func<CancellationToken, Task>? TransactionCommitHandler { get; init; }
 
@@ -666,6 +1330,7 @@ public sealed class WorkflowPersistenceCoordinatorShould
             this.WorkflowReadRequests.Add(request);
             foreach (var run in this.IncompleteRuns)
             {
+                await this.ReadCompletion;
                 cancellationToken.ThrowIfCancellationRequested();
                 yield return run;
             }
@@ -694,6 +1359,7 @@ public sealed class WorkflowPersistenceCoordinatorShould
         {
             var recordingTransaction = (RecordingWorkflowPersistenceTransaction)transaction;
             this.TransactionalUpserts.Add((recordingTransaction.Id, run));
+            this.TransactionalWrite?.Invoke(run);
             recordingTransaction.Stage(run);
             return Task.CompletedTask;
         }

@@ -57,6 +57,12 @@ internal sealed class WorkerExecutionInvoker(
             try
             {
                 var executor = worker.Work.ExecutorFactory(scope.ServiceProvider);
+                // Scope resolution, factories and initialization can outlive the claim.
+                if (worker.CheckWorkflowExecution is { } check)
+                {
+                    await check(cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
                 using var executionScope = activeProfile?.CreateMethodScope(
                     executor.GetType(),
                     nameof(IWorkExecutor.Execute),
@@ -78,6 +84,12 @@ internal sealed class WorkerExecutionInvoker(
                     throw new InvalidOperationException(
                         "Durable completion is enabled for this work. Successful executor code must call IWorkExecutionContext.CompleteDurably with the developer-owned transaction before committing it.");
                 }
+
+                // An ordinary effect may already have happened. A remote cancellation
+                // during the call still prevents declaring the unfinished child successful.
+                if (!worker.Configuration.Coordination.Durability.CompleteDurably &&
+                    !invocation.Result.HasErrors && worker.CheckWorkflowExecution is { } confirm)
+                    await confirm(cancellationToken);
 
                 return invocation;
             }

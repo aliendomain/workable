@@ -196,7 +196,7 @@ public sealed class WorkQueueAcceptanceCoordinatorShould
             new WorkSystemIdempotencyDiagnosticsTracker(),
             isAcceptingWork: () => true,
             getSystemExecutionToken: () => CancellationToken.None,
-            acceptPersistedEntry: (_, _) => Task.CompletedTask,
+            acceptPersistedEntries: (_, _) => Task.CompletedTask,
             leaseLost: _ => { });
         return new WorkQueueAcceptanceCoordinator(
             new WorkIdempotencyCoordinator(

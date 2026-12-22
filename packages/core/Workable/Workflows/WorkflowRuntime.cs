@@ -12,6 +12,7 @@ internal sealed class WorkflowRuntime
     private readonly string? systemName;
     private readonly bool requiresAuthorization;
     private readonly WorkflowCatalog catalog;
+    private readonly ConcurrentDictionary<string, string> definitionFingerprints = new();
     private readonly Func<string, RegisteredWork?> getRegisteredWork;
     private readonly Func<WorkRequestContext, CancellationToken, ValueTask<IWorkSystemSession>> createSession;
     private readonly Func<WorkerId, IWorkerHandle> createWorkerHandle;
@@ -63,6 +64,21 @@ internal sealed class WorkflowRuntime
         this.createWorkerHandle = createWorkerHandle;
         this.getAuthoritativeWorker = getAuthoritativeWorker;
         this.persistence = persistence;
+        this.persistence.Conflict += this.OnPersistenceConflict;
+        this.persistence.SiblingCommitted += (id, receipt) =>
+        {
+            if (this.runs.TryGetValue(id, out var run))
+            {
+                run.RecordChildReceipt(receipt);
+            }
+        };
+        this.persistence.ReceiptsCommitted += record =>
+        {
+            if (this.runs.TryGetValue(record.RunId, out var run))
+            {
+                run.AcknowledgeReceipts(record.ReceiptLeases);
+            }
+        };
         this.workflowEvents = workflowEvents ?? new WorkflowEventPublisher(default, null, new WorkEventStream());
         this.systemAuthorizationConfiguration = systemAuthorizationConfiguration;
         this.groupResolver = groupResolver;
@@ -74,7 +90,8 @@ internal sealed class WorkflowRuntime
             this.workflowEvents,
             getAuthoritativeWorker,
             delegatedQueue,
-            delegatedWorkers);
+            delegatedWorkers,
+            this.ReconcileRegisteredChild);
         if (!string.IsNullOrWhiteSpace(systemName))
         {
             this.durable = new DurableWorkflowExecutor(
@@ -127,6 +144,16 @@ internal sealed class WorkflowRuntime
         }
     }
 
+    private void OnPersistenceConflict(WorkflowRunId id, WorkflowPersistenceConflictException conflict)
+    {
+        if (this.runs.TryRemove(id, out var run))
+        {
+            run.TryClaimCompletion();
+            run.TrySetClaimedCompletionException(conflict);
+            this.AdvanceVersion();
+        }
+    }
+
     public void ClearRuns()
     {
         List<WorkflowRunState> activeRuns;
@@ -136,6 +163,7 @@ internal sealed class WorkflowRuntime
             activeRuns = [.. this.runs.Values];
             activeControls = [.. this.controls.Values];
             this.runs.Clear();
+            this.persistence.ClearRuns();
             this.executions.Clear();
             this.controls.Clear();
             this.cancellationsInProgress.Clear();
@@ -198,19 +226,24 @@ internal sealed class WorkflowRuntime
                 continue;
             }
 
-            var currentFingerprint = WorkflowDefinitionFingerprint.Create(workflow);
-            if (!string.Equals(record.DefinitionFingerprint, currentFingerprint, StringComparison.Ordinal))
+            var currentFingerprint = this.Fingerprint(workflow);
+            var matches = string.Equals(record.DefinitionFingerprint, currentFingerprint, StringComparison.Ordinal);
+            if (!matches && !IsFinal(record.Status))
             {
                 await this.FailRecoveredRunForDefinitionMismatch(record);
                 continue;
             }
 
-            var run = WorkflowRunState.Rehydrate(workflow, record, this.AdvanceVersion);
+            // Historical results belong to their original graph, including its step names.
+            var run = matches
+                ? WorkflowRunState.Rehydrate(workflow, record, this.AdvanceVersion)
+                : WorkflowRunState.FromPersistenceRecord(record, this.AdvanceVersion);
             if (!this.runs.TryAdd(run.Id, run))
             {
                 continue;
             }
 
+            this.persistence.RestoreRevision(record);
             this.recoveryPending[run.Id] = 0;
             recoveredRunIds.Add(run.Id);
             this.AdvanceVersion();
@@ -701,6 +734,13 @@ internal sealed class WorkflowRuntime
             try
             {
                 var cancelSession = await this.createSession(requestContext, cancellationToken);
+                if (workflow.Definition.Coordination.IsDurable)
+                {
+                    // Fence a stale blocked/paused owner before it can withdraw a
+                    // child's approval. The final parent write would be too late.
+                    await this.persistence.UpsertRun(run.Id, () => this.CreatePersistenceRecord(run), cancellationToken);
+                }
+
                 var childCancellation = await WorkflowExecutionSupport.CancelOutstandingChildren(
                     run,
                     cancelSession,
@@ -792,17 +832,16 @@ internal sealed class WorkflowRuntime
                         throw new InvalidOperationException(
                             $"Workflow run '{run.Id.Value:D}' became final while its '{action}' action gate was held.");
                     }
+
+                    // Signal before releasing the run gate. Otherwise a queued
+                    // dispatch can acquire it after acceptance with a live token.
+                    ApplyControlRequest(control, action, storedActionContext);
                 },
                 CancellationToken.None);
         }
-
-        if (action == WorkflowAction.Cancel)
-        {
-            control.RequestCancelWithContext(storedActionContext);
-        }
         else
         {
-            control.RequestPause();
+            ApplyControlRequest(control, action, storedActionContext);
         }
 
         this.workflowEvents.ActionAccepted(outcomeSnapshot, action, requestContext);
@@ -927,7 +966,12 @@ internal sealed class WorkflowRuntime
                 "workable.workflow.definition_mismatch",
                 $"Workflow '{record.DefinitionName}' run '{record.RunId.Value:D}' could not be recovered because the persisted workflow definition fingerprint does not match the current registered workflow.",
                 "workflow.definition")]);
-        this.runs.TryAdd(run.Id, run);
+        if (!this.runs.TryAdd(run.Id, run))
+        {
+            return;
+        }
+
+        this.persistence.RestoreRevision(record);
         this.AdvanceVersion();
         if (await this.TryPersistAndSetFinalCompletionWithActionGate(run, completion, shouldPersist: true))
         {
@@ -981,16 +1025,33 @@ internal sealed class WorkflowRuntime
                     return new WorkflowRunCompletion(current.Status, current, current.Messages);
                 }
 
-                if (completion.Status == WorkflowRunStatus.Canceled)
+                // A peer can observe the durable cancel and remove the child
+                // before this host receives the acknowledgment. The join can
+                // then report a missing child. Follow the accepted cancellation
+                // path, including cancellation of any remaining siblings.
+                if (control.CancelRequested && completion.Status == WorkflowRunStatus.Failed)
+                {
+                    control.Token.ThrowIfCancellationRequested();
+                }
+
+                // The last child can finish while an operator holds this gate
+                // to persist control intent. A successful wait is still provisional.
+                var pauseAtCompletion = completion.IsCompletedSuccessfully && control.PauseRequested;
+                if (completion.Status == WorkflowRunStatus.Canceled ||
+                    (completion.IsCompletedSuccessfully && control.CancelRequested))
                 {
                     completion = run.CreateFinalCompletion(
                         WorkflowRunStatus.Canceled,
                         completion.Messages,
                         completion.CancelOutstandingChildren);
                 }
+                else if (pauseAtCompletion)
+                {
+                    completion = run.Pause();
+                }
 
                 var shouldPersistState = workflow.Definition.Coordination.IsDurable &&
-                    (completion.Status == WorkflowRunStatus.Blocked || ShouldPersistFinalState(completion, control));
+                    (pauseAtCompletion || completion.Status == WorkflowRunStatus.Blocked || ShouldPersistFinalState(completion, control));
                 var shouldPublishCompletion = !completion.IsFinal ||
                     await this.TryPersistAndSetFinalCompletion(
                         run,
@@ -1254,39 +1315,19 @@ internal sealed class WorkflowRuntime
             return AutoResumeAttemptResult.Deferred;
         }
 
-        var outstandingWorkerIds = run.GetOutstandingWorkerIds()
-            .Distinct()
-            .ToArray();
-        if (outstandingWorkerIds.Length == 0)
+        if (!await this.CanResume(run, snapshot, workflow, cancellationToken))
         {
             return AutoResumeAttemptResult.NotEligible;
-        }
-
-        foreach (var workerId in outstandingWorkerIds)
-        {
-            if (run.TryGetChildReceipt(workerId, out var receipt) &&
-                IsSatisfiedForAutoResume(run, workflow, workerId, receipt.CompletionStatus))
-            {
-                continue;
-            }
-
-            var worker = await this.GetWorkerSnapshot(workerId, cancellationToken);
-            if (worker is null ||
-                !IsSatisfiedForAutoResume(
-                    run,
-                    workflow,
-                    workerId,
-                    WorkerStateMachine.CompletionStatusFor(worker.State)))
-            {
-                return AutoResumeAttemptResult.NotEligible;
-            }
         }
 
         var actionGate = this.ReferenceActionGate(runId);
         await actionGate.Sync.WaitAsync(CancellationToken.None);
         try
         {
-            if (!this.runs.TryGetValue(runId, out var currentRun) ||
+            // Shutdown drains receipt writes. Leave a newly satisfied wait
+            // for recovery instead of starting it on a canceled lifetime.
+            if (this.GetExecutionLifetimeToken().IsCancellationRequested ||
+                !this.runs.TryGetValue(runId, out var currentRun) ||
                 !ReferenceEquals(run, currentRun) ||
                 run.GetStatus() != WorkflowRunStatus.Blocked)
             {
@@ -1324,6 +1365,50 @@ internal sealed class WorkflowRuntime
         }
     }
 
+    private async Task<bool> CanResume(
+        WorkflowRunState run,
+        WorkflowRunSnapshot snapshot,
+        RegisteredWorkflow workflow,
+        CancellationToken cancellationToken)
+    {
+        var branchWaits = WorkflowExecutionSupport.BranchWaits(snapshot, workflow).ToArray();
+        if (branchWaits.Length == 0)
+        {
+            return await Satisfied(run.GetOutstandingWorkerIds());
+        }
+
+        foreach (var wait in branchWaits)
+        {
+            if (await Satisfied(wait))
+            {
+                return true;
+            }
+        }
+
+        return false;
+
+        async Task<bool> Satisfied(IReadOnlyList<WorkerId> ids)
+        {
+            foreach (var id in ids)
+            {
+                if (run.TryGetChildReceipt(id, out var receipt) &&
+                    IsSatisfiedForAutoResume(run, workflow, id, receipt.CompletionStatus))
+                {
+                    continue;
+                }
+
+                var worker = await this.GetWorkerSnapshot(id, cancellationToken);
+                if (worker is null || !IsSatisfiedForAutoResume(
+                    run, workflow, id, WorkerStateMachine.CompletionStatusFor(worker.State)))
+                {
+                    return false;
+                }
+            }
+
+            return ids.Count > 0;
+        }
+    }
+
     private CancellationToken GetExecutionLifetimeToken()
     {
         lock (this.lifecycleSync)
@@ -1335,9 +1420,72 @@ internal sealed class WorkflowRuntime
     private void AdvanceVersion()
         => Interlocked.Increment(ref this.version);
 
+    private async Task ReconcileRegisteredChild(WorkerId workerId)
+    {
+        if (this.pendingReceiptRegistrations.ContainsKey(workerId) &&
+            await this.GetWorkerSnapshot(workerId, CancellationToken.None) is { } worker)
+        {
+            await this.ObserveFinalWorkflowChild(worker, CancellationToken.None);
+        }
+    }
+
+    private static string? DispatchedWorkName(IEnumerable<WorkflowStepDefinition> steps, string name)
+        => steps.FirstOrDefault(s => s.Name == name) switch
+        {
+            DispatchWorkflowStepDefinition step => step.WorkDefinition.Name,
+            DispatchEachWorkflowStepDefinition step => step.WorkDefinition.Name,
+            _ => null,
+        };
+
+    internal WorkflowReceiptPlan PrepareWorkflowReceipt(WorkerRecord worker, IWorkflowChildCompletionTransaction completion,
+        CancellationToken cancellationToken)
+    {
+        var child = worker.WorkflowProvenance!;
+        if (!this.catalog.TryGet(child.DefinitionName, out var workflow) ||
+            !workflow.Definition.Coordination.IsDurable || !HasExactWorkflowRunIdentifier(worker.ToSnapshot(), child.RunId))
+        {
+            throw new WorkflowPersistenceConflictException(child.RunId);
+        }
+
+        var steps = WorkflowExecutionSupport.FlattenSteps(workflow.Steps);
+        if (DispatchedWorkName(steps, child.StepName) != worker.Work.Definition.Name)
+        {
+            throw new WorkflowPersistenceConflictException(child.RunId);
+        }
+
+        if (!this.persistence.SupportsTransactionalReceipts)
+        {
+            throw new NotSupportedException("CompleteDurably for a workflow child requires ITransactionalWorkflowReceiptStore.");
+        }
+
+        var result = completion.Result ?? WorkExecutionResult.Success();
+        if (result.HasErrors)
+        {
+            throw new InvalidOperationException("A failed result cannot complete a durable workflow child.");
+        }
+
+        foreach (var consumer in steps.OfType<DispatchEachWorkflowStepDefinition>()
+            .Where(s => s.SourceStep.StepName == child.StepName))
+        {
+            WorkflowExecutionSupport.ValidateTransactionalOutput(consumer, result.Output);
+        }
+
+        var transaction = completion.WorkflowTransaction ??
+            throw new InvalidOperationException("The workflow transaction is required for durable child completion.");
+        var receipt = new WorkflowChildReceipt(worker.Id, child.StepName, worker.Work.Definition.Name,
+            WorkerState.Completed, DateTimeOffset.UtcNow, result.Messages, result.Output);
+        var fingerprint = this.Fingerprint(workflow);
+        var persistence = this.persistence;
+        return new WorkflowReceiptPlan(
+            () => persistence.StageChildReceipt(child, fingerprint, receipt, transaction, cancellationToken),
+            () => persistence.ReadCommittedChild(child, fingerprint, receipt));
+    }
+
     internal async Task ObserveFinalWorkflowChild(
         WorkerSnapshot worker,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        WorkQueueDurabilityLease? lease = null,
+        bool stagedReceipt = false)
     {
         ArgumentNullException.ThrowIfNull(worker);
 
@@ -1347,9 +1495,41 @@ internal sealed class WorkflowRuntime
             return;
         }
 
-        if (!TryGetWorkflowProvenance(worker, out var provenance) ||
-            !this.runs.TryGetValue(provenance.RunId, out var run) ||
-            !string.Equals(provenance.DefinitionName, run.DefinitionName, StringComparison.OrdinalIgnoreCase) ||
+        if (!TryGetWorkflowProvenance(worker, out var provenance))
+        {
+            return;
+        }
+
+        this.catalog.TryGet(provenance.DefinitionName, out var workflow);
+        var receipt = new WorkflowChildReceipt(
+            worker.Id, provenance.StepName, worker.DefinitionName, worker.State,
+            worker.StateChangedAt, worker.Messages, worker.Output);
+        this.runs.TryGetValue(provenance.RunId, out var run);
+        if (stagedReceipt && worker.State == WorkerState.Completed)
+        {
+            if (run is not null && run.StepContainsWorker(provenance.StepName, worker.Id))
+            {
+                await this.persistence.ObserveCommittedChild(run.Id, worker.Id);
+                if (this.runs.ContainsKey(run.Id) && !this.recoveryPending.ContainsKey(run.Id))
+                {
+                    this.workflowEvents.StepUpdated(run.ToSnapshot(), provenance.StepName);
+                    await this.TryAutoResumeBlockedRunSafely(run.Id);
+                }
+            }
+            return;
+        }
+
+        if (lease is not null && workflow?.Definition.Coordination.IsDurable == true &&
+            (run is null || !run.StepContainsWorker(provenance.StepName, worker.Id)))
+        {
+            if (!HasExactWorkflowRunIdentifier(worker, provenance.RunId))
+                throw new WorkQueueDurabilityLeaseLostException(lease);
+
+            await this.PublishRemoteChild(provenance, this.Fingerprint(workflow), receipt, lease);
+            return;
+        }
+
+        if (run is null || !string.Equals(provenance.DefinitionName, run.DefinitionName, StringComparison.OrdinalIgnoreCase) ||
             !run.TryGetStepWorkerIds(provenance.StepName, out _))
         {
             return;
@@ -1364,24 +1544,19 @@ internal sealed class WorkflowRuntime
 
             // Non-durable children begin execution as soon as queue acceptance completes. A fast child can
             // therefore finish just before the executor records its worker id against the workflow step.
-            // Retention retries the observation after step registration catches up.
+            // Registration checks this flag. Recheck membership in case registration
+            // finished between the first membership check and publication of the flag.
             this.pendingReceiptRegistrations[worker.Id] = 0;
-            return;
+            if (!run.StepContainsWorker(provenance.StepName, worker.Id))
+            {
+                return;
+            }
         }
 
         this.pendingReceiptRegistrations.TryRemove(worker.Id, out _);
-        var receipt = new WorkflowChildReceipt(
-            worker.Id,
-            provenance.StepName,
-            worker.DefinitionName,
-            worker.State,
-            worker.StateChangedAt,
-            worker.Messages,
-            worker.Output);
-        this.catalog.TryGet(run.DefinitionName, out var workflow);
-        await this.PersistWorkflowChildReceiptCoalesced(run, provenance.StepName, receipt, workflow);
+        await this.PersistWorkflowChildReceiptCoalesced(run, provenance.StepName, receipt, workflow, lease);
 
-        if (this.recoveryPending.ContainsKey(run.Id))
+        if (this.recoveryPending.ContainsKey(run.Id) || !this.runs.ContainsKey(run.Id))
         {
             return;
         }
@@ -1395,6 +1570,38 @@ internal sealed class WorkflowRuntime
         }
 
         await this.TryAutoResumeBlockedRunSafely(run.Id);
+    }
+
+    private async Task PublishRemoteChild(WorkflowProvenance child, string fingerprint,
+        WorkflowChildReceipt receipt, WorkQueueDurabilityLease lease)
+    {
+        // The peer may have no local run or retention callback for this child.
+        // Keep the original result and lease, releasing the parent gate between
+        // attempts. Each attempt reads back before writing, including after a lost ack.
+        var lifetime = this.GetExecutionLifetimeToken();
+        var delay = AutoResumeRetryInitialDelay;
+        while (true)
+        {
+            try
+            {
+                await this.persistence.PublishClaimedChild(child, fingerprint, receipt, lease);
+                return;
+            }
+            catch (WorkflowPersistenceConflictException)
+            {
+                // SQL reports a replaced lease as a revision conflict. Readback
+                // has already failed to confirm the result or a newer revision.
+                throw new WorkQueueDurabilityLeaseLostException(lease);
+            }
+            catch (Exception error) when (error is TimeoutException or WorkPersistenceStoreUnavailableException)
+            {
+                this.logger.LogWarning(error,
+                    "Retrying workflow receipt for remote child {WorkerId} in run {WorkflowRunId}.",
+                    receipt.WorkerId.Value, child.RunId.Value);
+                await Task.Delay(delay, lifetime);
+                delay = NextAutoResumeRetryDelay(delay);
+            }
+        }
     }
 
     private async Task TryAutoResumeBlockedRunSafely(WorkflowRunId runId)
@@ -1508,14 +1715,15 @@ internal sealed class WorkflowRuntime
         WorkflowRunState run,
         string stepName,
         WorkflowChildReceipt receipt,
-        RegisteredWorkflow? workflow)
+        RegisteredWorkflow? workflow,
+        WorkQueueDurabilityLease? lease)
     {
         while (true)
         {
             var receiptPersistence = this.receiptPersistences.GetOrAdd(
                 receipt.WorkerId,
                 _ => new Lazy<Task>(
-                    () => this.PersistWorkflowChildReceipt(run, stepName, receipt, workflow),
+                    () => this.PersistWorkflowChildReceipt(run, stepName, receipt, workflow, lease),
                     LazyThreadSafetyMode.ExecutionAndPublication));
             try
             {
@@ -1542,10 +1750,11 @@ internal sealed class WorkflowRuntime
         WorkflowRunState run,
         string stepName,
         WorkflowChildReceipt receipt,
-        RegisteredWorkflow? workflow)
+        RegisteredWorkflow? workflow,
+        WorkQueueDurabilityLease? lease)
     {
         var isRetry = this.failedReceiptPersistences.ContainsKey(receipt.WorkerId);
-        var changed = run.RecordChildReceipt(receipt);
+        var changed = run.RecordChildReceipt(receipt, lease);
         try
         {
             if (workflow?.Definition.Coordination.IsDurable == true)
@@ -1564,7 +1773,7 @@ internal sealed class WorkflowRuntime
             throw;
         }
 
-        if (changed || isRetry)
+        if ((changed || isRetry) && this.runs.ContainsKey(run.Id))
         {
             this.workflowEvents.StepUpdated(run.ToSnapshot(), stepName);
         }
@@ -1646,6 +1855,61 @@ internal sealed class WorkflowRuntime
             receipt.CompletionStatus == WorkCompletionStatus.Canceled &&
             WorkflowExecutionSupport.ResolveCanceledChildBehavior(run, workflow, receipt.WorkerId) ==
                 WorkflowCanceledChildBehavior.CancelWorkflow);
+
+    private string Fingerprint(RegisteredWorkflow workflow)
+        => this.definitionFingerprints.GetOrAdd(workflow.Definition.Name,
+            static (_, registration) => WorkflowDefinitionFingerprint.Create(registration), workflow);
+
+    internal async ValueTask<WorkflowClaimStatus> InspectChildClaim(
+        WorkflowProvenance child, WorkerId id, string workName, bool firstClaim, CancellationToken token,
+        WorkflowRunPersistenceRecord? observed = null)
+    {
+        if (!this.catalog.TryGet(child.DefinitionName, out var workflow) || !workflow.Definition.Coordination.IsDurable)
+            return WorkflowClaimStatus.Incompatible;
+
+        // A peer may have dispatched a different graph or failed our local run
+        // for a definition mismatch since startup, even on a child's first lease.
+        var fingerprint = this.Fingerprint(workflow);
+        if (this.runs.TryGetValue(child.RunId, out var local))
+        {
+            if (local.DefinitionName != child.DefinitionName || local.DefinitionFingerprint != fingerprint)
+                return WorkflowClaimStatus.Incompatible;
+            if (this.HasSuccessfulReceipt(child, id, workName)) return WorkflowClaimStatus.AlreadyCompleted;
+        }
+
+        var saved = observed ?? await this.persistence.ReadRun(child.RunId, token);
+        if (saved is null || saved.RunId != child.RunId || saved.WorkSystemName != this.systemName ||
+            saved.DefinitionName != child.DefinitionName || saved.DefinitionFingerprint != fingerprint ||
+            !WorkflowPersistenceCoordinator.IsDispatched(saved, child.StepName, id) ||
+            saved.Status == WorkflowRunStatus.Failed && saved.Messages.Any(m => m.Code == "workable.workflow.definition_mismatch"))
+            return WorkflowClaimStatus.Incompatible;
+
+        if (!firstClaim && saved.ChildReceipts.Any(r => r.WorkerId == id && r.StepName == child.StepName &&
+            r.DefinitionName == workName && r.State == WorkerState.Completed))
+            return WorkflowClaimStatus.AlreadyCompleted;
+
+        if (saved.Status == WorkflowRunStatus.Canceled)
+        {
+            // Withdrawal may have committed before the former owner could delete
+            // its queue row. A receipt for a different dispatch is never authority.
+            return saved.RunRevision.HasValue && !saved.ChildReceipts.Any(r => r.WorkerId == id &&
+                (r.State != WorkerState.Canceled || r.StepName != child.StepName || r.DefinitionName != workName)) &&
+                DispatchedWorkName(WorkflowExecutionSupport.FlattenSteps(workflow.Steps), child.StepName) == workName
+                ? WorkflowClaimStatus.ParentCanceled : WorkflowClaimStatus.Incompatible;
+        }
+        return saved.PendingControlAction == nameof(WorkflowAction.Cancel)
+            ? WorkflowClaimStatus.Incompatible : WorkflowClaimStatus.Compatible;
+    }
+
+    internal bool HasSuccessfulReceipt(WorkflowProvenance provenance, WorkerId workerId, string workName)
+        => this.runs.TryGetValue(provenance.RunId, out var run) &&
+            run.DefinitionName == provenance.DefinitionName &&
+            run.TryGetChildReceipt(workerId, out var receipt) &&
+            receipt.StepName == provenance.StepName &&
+            receipt.DefinitionName == workName &&
+            receipt.State == WorkerState.Completed &&
+            !this.failedReceiptPersistences.ContainsKey(workerId) &&
+            !this.receiptPersistences.ContainsKey(workerId);
 
     internal bool ShouldKeepWorkflowChildWorker(WorkerSnapshot worker)
     {
@@ -1977,44 +2241,37 @@ internal sealed class WorkflowRuntime
 
     private IReadOnlyList<WorkMessage> ValidateDispatchDurability(RegisteredWorkflow workflow)
     {
-        if (workflow.Definition.Coordination.IsDurable)
-        {
-            return [];
-        }
+        var isDurable = workflow.Definition.Coordination.IsDurable;
+        if (isDurable && this.persistence.SupportsTransactionalReceipts) return [];
 
         var messages = new List<WorkMessage>();
-        this.ValidateDispatchDurability(workflow.Definition, workflow.Steps, messages);
-        return messages;
-    }
-
-    private void ValidateDispatchDurability(
-        WorkflowDefinition workflow,
-        IReadOnlyList<WorkflowStepDefinition> steps,
-        List<WorkMessage> messages)
-    {
-        foreach (var step in steps)
+        foreach (var step in WorkflowExecutionSupport.FlattenSteps(workflow.Steps))
         {
-            switch (step)
+            var work = step switch
             {
-                case DispatchWorkflowStepDefinition dispatch:
-                    if (this.getRegisteredWork(dispatch.WorkDefinition.Name) is { } registeredWork &&
-                        registeredWork.DefaultRuntimePlan.Configuration.Coordination.IsDurabilityEnabled)
-                    {
-                        messages.Add(WorkMessage.Error(
-                            "workable.workflow.child_durability_requires_durable_workflow",
-                            $"Workflow '{workflow.Name}' cannot dispatch durably queued work '{dispatch.WorkDefinition.Name}' from step '{dispatch.Name}' unless the workflow itself is durable.",
-                            "workflow.coordination"));
-                    }
+                DispatchWorkflowStepDefinition dispatch => dispatch.WorkDefinition,
+                DispatchEachWorkflowStepDefinition each => each.WorkDefinition,
+                _ => null,
+            };
+            if (work is null || this.getRegisteredWork(work.Name) is not { } registered) continue;
 
-                    break;
-                case ParallelWorkflowStepDefinition parallel:
-                    this.ValidateDispatchDurability(workflow, parallel.Steps, messages);
-                    break;
-                case BranchWorkflowStepDefinition branch:
-                    this.ValidateDispatchDurability(workflow, branch.Steps, messages);
-                    break;
+            var coordination = registered.DefaultRuntimePlan.Configuration.Coordination;
+            if (isDurable && coordination.Durability.CompleteDurably)
+            {
+                return [WorkMessage.Error("workable.workflow.transactional_receipts_required",
+                    $"Step '{step.Name}' uses CompleteDurably and requires ITransactionalWorkflowReceiptStore.",
+                    "workflow.coordination")];
+            }
+            if (!isDurable && coordination.IsDurabilityEnabled)
+            {
+                messages.Add(WorkMessage.Error(
+                    "workable.workflow.child_durability_requires_durable_workflow",
+                    $"Workflow '{workflow.Definition.Name}' cannot dispatch durably queued work '{work.Name}' from step '{step.Name}' unless the workflow itself is durable.",
+                    "workflow.coordination"));
             }
         }
+
+        return messages;
     }
 
     private readonly record struct WorkflowOperationAuthorization(

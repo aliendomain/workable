@@ -18,7 +18,7 @@ namespace Workable.Tests;
 [Collection(nameof(SqlServerTestHostCollection))]
 [Trait("Category", "SqlServerIntegration")]
 [Trait("Category", "PersistenceIntegration")]
-public sealed class WorkableSqlServerPersistenceTests : IAsyncLifetime
+public sealed partial class WorkableSqlServerPersistenceTests : IAsyncLifetime
 {
     private const int DatabaseCreationAttempts = 3;
     private const int TransientFileInitializationErrorNumber = 17053;
@@ -74,6 +74,10 @@ public sealed class WorkableSqlServerPersistenceTests : IAsyncLifetime
 
     public async Task DisposeAsync()
     {
+        // Release sessions for this database only. Other tests and connection
+        // fault relays have separate connection strings and lifetimes.
+        await using var database = new SqlConnection(this.ConnectionString);
+        SqlConnection.ClearPool(database);
         await using var connection = new SqlConnection(this.sqlServer.MasterConnectionString);
         await connection.OpenAsync();
         await DropDatabaseIfExists(connection, this.databaseName);
@@ -2294,7 +2298,7 @@ WHERE Component = N'QueueDurability';
 UPDATE workable.SchemaVersion
 SET Version = CASE Component
     WHEN N'QueueDurability' THEN 3
-    WHEN N'WorkflowPersistence' THEN 5
+    WHEN N'WorkflowPersistence' THEN 6
     WHEN N'ExecutionDiagnostics' THEN 6
 END,
 UpdatedAt = '2000-01-01T00:00:00+00:00'
@@ -2306,7 +2310,7 @@ WHERE Component IN (N'QueueDurability', N'WorkflowPersistence', N'ExecutionDiagn
         Assert.Equal(6, await Scalar<int>(connection, """
 SELECT Version FROM workable.SchemaVersion WHERE Component = N'QueueDurability';
 """));
-        Assert.Equal(5, await Scalar<int>(connection, """
+        Assert.Equal(6, await Scalar<int>(connection, """
 SELECT Version FROM workable.SchemaVersion WHERE Component = N'WorkflowPersistence';
 """));
         Assert.Equal(7, await Scalar<int>(connection, """
@@ -3832,6 +3836,7 @@ FROM workable.WorkflowRuns;
 
         var first = await ClaimReady(store, "first", 48, "default");
         Assert.Equal(48, first.Count);
+        Assert.All(first, entry => Assert.True(entry.IsFirstClaim));
         Assert.False(first[^1].ReadyQueueDrained);
         Assert.True(ids.Take(48).ToHashSet().SetEquals(first.Select(row => row.Lease.WorkerId)));
         var second = await ClaimReady(store, "second", 32, "default");
@@ -4034,7 +4039,9 @@ FROM workable.WorkflowRuns;
         var store = provider.GetRequiredService<IWorkPersistenceStore>();
         var lifecycle = Assert.IsAssignableFrom<IWorkLifecycleStore>(store);
         await store.Enqueue(CapacityEntry(name, "held"));
-        var prior = Assert.Single(await ClaimReady(store, "owner", 1, name)).Lease;
+        var original = Assert.Single(await ClaimReady(store, "owner", 1, name));
+        Assert.True(original.IsFirstClaim);
+        var prior = original.Lease;
         await lifecycle.Save(prior, new WorkRecovery(Generation: 1, State: state), null, default);
         await store.Enqueue(CapacityEntry(name, "active"));
         var active = Assert.Single(await ClaimReady(store, "other", 1, name)).Lease;
@@ -4042,6 +4049,7 @@ FROM workable.WorkflowRuns;
         await ExpireLease(connection, "held");
         var replacement = Assert.Single(await ClaimReady(store, "replacement", 1, name));
         Assert.Equal(prior.WorkerId, replacement.Lease.WorkerId);
+        Assert.False(replacement.IsFirstClaim);
         Assert.Equal(state, replacement.Recovery!.State);
         await Assert.ThrowsAsync<WorkQueueDurabilityLeaseLostException>(() => lifecycle.Load(prior, default));
         Assert.False(await lifecycle.TryReserveExecution(replacement.Lease, default));
@@ -5539,7 +5547,7 @@ WHERE SubjectType = N'order'
                 ran.TrySetResult();
                 return Task.FromResult(WorkExecutionResult.Success());
             },
-            configuration => configuration.QueueDurably());
+            configuration => configuration.QueueDurably().ReturnAfterCompleted());
         await system.Start();
 
         await using var connection = await this.OpenConnection();
@@ -5547,7 +5555,7 @@ WHERE SubjectType = N'order'
         var options = WorkerOptions.Default.WithSqlServerQueueDurabilityTransaction(connection, transaction);
         var input = WorkInput.Empty.WithSubject(new WorkSubjectId("order", "transactional"));
 
-        var handle = await system.Queue.Enqueue("sql-existing-transaction", input, options);
+        var handle = await system.Queue.Enqueue("sql-existing-transaction", input, options).WaitAsync(TimeSpan.FromSeconds(5));
         await using (var visibilityConnection = await this.OpenConnection())
         {
             Assert.Equal(0, await CountReadableRowsForSubject(visibilityConnection, "transactional"));
@@ -5747,9 +5755,12 @@ VALUES (@OrderId);
 """;
                 AddParameter(command, "@OrderId", orderId);
                 await command.ExecuteNonQueryAsync(cancellationToken);
-                await transaction.RollbackAsync(CancellationToken.None);
-                return WorkExecutionResult.Failure(
+                var failure = WorkExecutionResult.Failure(
                     [WorkMessage.Error("business.failed", "Business work failed.")]);
+                await Assert.ThrowsAsync<ArgumentException>("result", () =>
+                    context.CompleteDurablyWithSqlServerTransaction(connection, transaction, failure, cancellationToken));
+                await transaction.RollbackAsync(CancellationToken.None);
+                return failure;
             },
             configuration => configuration.QueueDurably().CompleteDurably());
         await system.Start();
@@ -5768,6 +5779,7 @@ WHERE OrderId = N'{Escape(orderId)}';
         await system.Stop();
 
         Assert.Equal(WorkCompletionStatus.Failed, completion.Status);
+        Assert.Contains(completion.Messages, message => message.Code == "business.failed");
         Assert.Equal(0, businessRows);
     }
 
@@ -5829,7 +5841,7 @@ SET NUMERIC_ROUNDABORT ON;
                 ran.TrySetResult();
                 return Task.FromResult(WorkExecutionResult.Success());
             },
-            configuration => configuration.QueueDurably());
+            configuration => configuration.QueueDurably().ReturnAfterStarted());
         await system.Start();
 
         await using var connection = await this.OpenConnection();
@@ -5837,7 +5849,7 @@ SET NUMERIC_ROUNDABORT ON;
         var options = WorkerOptions.Default.WithSqlServerQueueDurabilityTransaction(connection, transaction);
         var input = WorkInput.Empty.WithSubject(new WorkSubjectId("order", "rollback"));
 
-        var handle = await system.Queue.Enqueue("sql-existing-transaction-rollback", input, options);
+        var handle = await system.Queue.Enqueue("sql-existing-transaction-rollback", input, options).WaitAsync(TimeSpan.FromSeconds(5));
         var workerId = RequiredWorkerId(handle);
         await using (var visibilityConnection = await this.OpenConnection())
         {
@@ -6893,7 +6905,7 @@ WHERE entries.WorkerId = '{firstWorkerId.Value}'
                 "completing-transaction",
                 DateTimeOffset.UtcNow.AddMinutes(-5),
                 leaseId: leaseId,
-                leaseExpiresAt: DateTimeOffset.UtcNow.AddMinutes(-1));
+                leaseExpiresAt: DateTimeOffset.UtcNow.AddMinutes(1));
         }
 
         var provider = new ServiceCollection()
@@ -6909,6 +6921,10 @@ WHERE entries.WorkerId = '{firstWorkerId.Value}'
                 new WorkQueueDurabilityLease(workerId, "completing-owner", leaseId))],
             new WorkableSqlServerQueueDurabilityTransaction(completionConnection, completionTransaction));
 
+        // Verify the delete holds the row independently of the still-live lease.
+        await using var observer = await this.OpenConnection();
+        Assert.Equal(0, await Scalar<int>(observer,
+            "SELECT COUNT(*) FROM workable.WorkQueueEntries WITH (READPAST, READCOMMITTEDLOCK);"));
         var claimedWhileCompleting = await ClaimReady(store, "consumer", batchSize: 10);
         await completionTransaction.CommitAsync();
 
@@ -6938,7 +6954,7 @@ WHERE entries.WorkerId = '{firstWorkerId.Value}'
                 "completion-rollback",
                 DateTimeOffset.UtcNow.AddMinutes(-5),
                 leaseId: leaseId,
-                leaseExpiresAt: DateTimeOffset.UtcNow.AddMinutes(-1));
+                leaseExpiresAt: DateTimeOffset.UtcNow.AddMinutes(1));
         }
 
         var provider = new ServiceCollection()
@@ -6955,6 +6971,8 @@ WHERE entries.WorkerId = '{firstWorkerId.Value}'
             new WorkableSqlServerQueueDurabilityTransaction(completionConnection, completionTransaction));
         await completionTransaction.RollbackAsync();
 
+        Assert.Empty(await ClaimReady(store, "consumer", batchSize: 10));
+        await ExpireLease(completionConnection, "completion-rollback");
         var claimedAfterRollback = await ClaimReady(store, "consumer", batchSize: 10);
 
         Assert.Equal(workerId, claimedAfterRollback.Single().Lease.WorkerId);
@@ -9265,13 +9283,116 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
 
     // Faults bracket the actual SQL transaction. Fencing, reads, audit and cleanup all use real SQL.
     private sealed class FaultingSqlLifecycleStore(IWorkPersistenceStore sql, WorkerState target, bool afterCommit)
-        : IWorkPersistenceStore, IWorkLifecycleStore
+        : ITransactionalWorkflowReceiptStore, IWorkLifecycleStore, IWorkflowClaimStore, IUnusedWorkReservationStore
     {
+        public Func<IReadOnlyList<WorkflowChildClaim>, Task>? BeforeValidation { get; set; }
+        public Func<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>, Task>? AfterValidation { get; set; }
+
+        public async Task<IReadOnlyDictionary<WorkerId, WorkflowClaimObservation>> ReadWorkflowClaims(
+            string systemName, IReadOnlyList<WorkflowChildClaim> claims, CancellationToken token)
+        {
+            if (this.BeforeValidation is { } before) await before(claims);
+            var rows = await ((IWorkflowClaimStore)sql).ReadWorkflowClaims(systemName, claims, token);
+            if (this.AfterValidation is { } after) await after(rows);
+            return rows;
+        }
+
+        public Task ReleaseUnusedReservation(WorkQueueDurabilityLease lease, CancellationToken token)
+            => ((IUnusedWorkReservationStore)sql).ReleaseUnusedReservation(lease, token);
+
+        public Task StageWorkflowChildReceipt(WorkflowRunPersistenceRecord run, IWorkflowPersistenceTransaction transaction, CancellationToken token)
+            => ((ITransactionalWorkflowReceiptStore)sql).StageWorkflowChildReceipt(run, transaction, token);
+
         private readonly IWorkLifecycleStore lifecycle = (IWorkLifecycleStore)sql;
+        public Func<Task>? BeforeCommit { get; set; }
         public Func<Task>? AfterCommit { get; set; }
+        public Func<Task>? BeforeRetention { get; set; }
+        public Func<WorkflowRunPersistenceRecord, bool, Task>? WorkflowWriteBoundary { get; set; }
+        public Task InitializeWorkflows(WorkflowPersistenceInitializationContext context, CancellationToken token)
+            => sql.InitializeWorkflows(context, token);
+        public Func<bool, Task>? DispatchCommitBoundary { get; set; }
+        public Func<Task>? BeforeDispatch { get; set; }
+        public async Task<IWorkflowPersistenceTransaction> BeginWorkflowTransaction(WorkflowPersistenceTransactionRequest request, CancellationToken token)
+        {
+            if (this.BeforeDispatch is not null) await this.BeforeDispatch();
+            var transaction = await sql.BeginWorkflowTransaction(request, token);
+            return this.DispatchCommitBoundary is null ? transaction : new ObservedTransaction(transaction, this.DispatchCommitBoundary);
+        }
+        public bool RejectReceiptReadback { get; set; }
+        public Action<WorkflowPersistenceReadRequest>? BeforeWorkflowRead { get; set; }
+        public Func<WorkflowRunPersistenceRecord, Task>? OnRestore { get; set; }
+        public Func<WorkflowRunPersistenceRecord, Task>? AfterScopedRead { get; set; }
+        public Func<Task>? BeforeClaimReady { get; set; }
+        public Action? AfterEmptyReadyClaim { get; set; }
+        public Action<WorkApprovalRecord, bool>? ApprovalSaveBoundary { get; set; }
+        public Func<Task>? BeforeApproval { get; set; }
+
+        public IAsyncEnumerable<WorkflowRunPersistenceRecord> ListWorkflowRuns(WorkflowPersistenceReadRequest request, CancellationToken token)
+        {
+            if (this.RejectReceiptReadback && request.RunId.HasValue && request.Transaction is null)
+                throw new TimeoutException("The child could not read its committed receipt.");
+            this.BeforeWorkflowRead?.Invoke(request);
+            var rows = sql.ListWorkflowRuns(request.Transaction is ObservedTransaction observed ? request with { Transaction = observed.Inner } : request, token);
+            if (request.RunId.HasValue && this.AfterScopedRead is { } after) return ObserveRestore(rows, after);
+            return request.RunId is null && this.OnRestore is { } onRestore ? ObserveRestore(rows, onRestore) : rows;
+        }
+
+        private static async IAsyncEnumerable<WorkflowRunPersistenceRecord> ObserveRestore(
+            IAsyncEnumerable<WorkflowRunPersistenceRecord> rows, Func<WorkflowRunPersistenceRecord, Task> onRestore)
+        {
+            await foreach (var row in rows)
+            {
+                await onRestore(row);
+                yield return row;
+            }
+        }
+        public async Task UpsertWorkflowRun(WorkflowRunPersistenceRecord run, CancellationToken token)
+        {
+            if (this.WorkflowWriteBoundary is not null) await this.WorkflowWriteBoundary(run, false);
+            await sql.UpsertWorkflowRun(run, token);
+            if (this.WorkflowWriteBoundary is not null) await this.WorkflowWriteBoundary(run, true);
+        }
+        public Task UpsertWorkflowRun(WorkflowRunPersistenceRecord run, IWorkflowPersistenceTransaction transaction, CancellationToken token)
+            => sql.UpsertWorkflowRun(run, transaction is ObservedTransaction observed ? observed.Inner : transaction, token);
+        public Func<WorkflowRunId, Task>? BeforePurge { get; set; }
+        public async Task DeleteWorkflowRun(WorkflowPersistenceDeleteRequest request, CancellationToken token)
+        {
+            if (this.BeforePurge is { } capture) await capture(request.RunId);
+            await sql.DeleteWorkflowRun(request, token);
+        }
+        public Task DeleteWorkflowRun(WorkflowPersistenceDeleteRequest request, IWorkflowPersistenceTransaction transaction, CancellationToken token)
+            => sql.DeleteWorkflowRun(request, transaction, token);
+        public Task<bool> DurableWorkerExists(WorkerId id, CancellationToken token)
+            => sql.DurableWorkerExists(id, token);
+        public Task<IReadOnlySet<WorkerId>> DurableWorkersExist(IReadOnlyCollection<WorkerId> ids, CancellationToken token)
+            => sql.DurableWorkersExist(ids, token);
+        public bool SupportsFailedWorkerRecovery => sql.SupportsFailedWorkerRecovery;
+        public bool OrderClaimsByName { get; set; }
+        public IAsyncEnumerable<WorkQueueDurabilityFailedEntry> ClaimFailed(WorkQueueDurabilityClaimRequest request, CancellationToken token)
+        {
+            var failed = sql.ClaimFailed(request, token);
+            return this.OrderClaimsByName ? OrderBatch(failed, e => e.DefinitionName) : failed;
+        }
+
+        // Preserve the provider's actual lease batch. Make record ordering deterministic.
+        private static async IAsyncEnumerable<T> OrderBatch<T>(IAsyncEnumerable<T> batch, Func<T, string> name)
+        {
+            var entries = new List<T>();
+            await foreach (var item in batch) entries.Add(item);
+            foreach (var entry in entries.OrderBy(name, StringComparer.Ordinal)) yield return entry;
+        }
+        public async Task RetainFailed(IReadOnlyList<WorkQueueDurabilityFailureRequest> workers, CancellationToken token)
+        {
+            if (this.BeforeRetention is not null)
+            {
+                await this.BeforeRetention();
+            }
+            await sql.RetainFailed(workers, token);
+        }
         // In the handoff test only the second host may compete for the replacement lease.
         public bool YieldToSecondHost { get; set; }
-        private bool YieldNextClaim { get; set; }
+        public volatile bool YieldNextClaim;
+        public bool ClaimOne { get; set; }
         public int SaveAttempts { get; private set; }
         public bool ReadBack { get; private set; }
 
@@ -9280,10 +9401,23 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
             var fail = next.State == target && ++this.SaveAttempts == 1;
             if (fail && !afterCommit)
             {
+                if (this.BeforeCommit is not null)
+                {
+                    await this.BeforeCommit();
+                }
                 throw new TimeoutException("Before SQL save");
             }
 
-            await this.lifecycle.Save(lease, next, audit, token);
+            if (audit?.Decision == "Approve" && this.BeforeApproval is { } before) await before();
+            if (audit is not null) this.ApprovalSaveBoundary?.Invoke(audit, false);
+            try
+            {
+                await this.lifecycle.Save(lease, next, audit, token);
+            }
+            finally
+            {
+                if (audit is not null) this.ApprovalSaveBoundary?.Invoke(audit, true);
+            }
             if (fail)
             {
                 if (this.AfterCommit is not null)
@@ -9309,7 +9443,14 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
         public Task Initialize(WorkQueueDurabilityInitializationContext context, CancellationToken token)
             => sql.Initialize(context, token);
         public Task Enqueue(WorkQueueDurabilityEnqueueRequest request, CancellationToken token)
-            => sql.Enqueue(request, token);
+        {
+            if (request.Transaction is ObservedTransaction observed)
+            {
+                observed.Dispatching |= request.WorkflowProvenance?.StepName == "send";
+                request = request with { Transaction = observed.Inner };
+            }
+            return sql.Enqueue(request, token);
+        }
         public Task ReserveIdempotency(WorkIdempotencyPersistenceRequest request, CancellationToken token)
             => sql.ReserveIdempotency(request, token);
         public async IAsyncEnumerable<WorkQueueDurabilityEntry> ClaimReady(WorkQueueDurabilityClaimRequest request,
@@ -9320,18 +9461,29 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
                 yield break;
             }
 
-            await foreach (var entry in sql.ClaimReady(request, token))
+            if (this.BeforeClaimReady is { } beforeClaim) await beforeClaim();
+            if (this.ClaimOne) request = request with { BatchSize = 1 };
+            var batch = sql.ClaimReady(request, token);
+            if (this.OrderClaimsByName) batch = OrderBatch(batch, e => e.DefinitionName);
+            var empty = true;
+            await foreach (var entry in batch)
             {
+                empty = false;
                 this.YieldNextClaim = this.YieldToSecondHost;
                 yield return entry;
             }
+            if (empty) this.AfterEmptyReadyClaim?.Invoke();
         }
         public Task RenewLeases(IReadOnlyList<WorkQueueDurabilityLease> leases, TimeSpan duration, CancellationToken token)
             => sql.RenewLeases(leases, duration, token);
         public Task RetainFailed(IReadOnlyList<WorkQueueDurabilityCleanupRequest> workers, CancellationToken token)
             => sql.RetainFailed(workers, token);
-        public Task DeleteFinal(IReadOnlyList<WorkQueueDurabilityCleanupRequest> workers, CancellationToken token)
-            => sql.DeleteFinal(workers, token);
+        public Func<Task>? BeforeFinalDelete { get; set; }
+        public async Task DeleteFinal(IReadOnlyList<WorkQueueDurabilityCleanupRequest> workers, CancellationToken token)
+        {
+            if (this.BeforeFinalDelete is { } before) await before();
+            await sql.DeleteFinal(workers, token);
+        }
         public Task DeleteFinal(IReadOnlyList<WorkQueueDurabilityCleanupRequest> workers, IWorkQueueDurabilityTransaction transaction, CancellationToken token)
             => sql.DeleteFinal(workers, transaction, token);
     }

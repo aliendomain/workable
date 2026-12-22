@@ -63,6 +63,8 @@ Workable also lets the host control how long shutdown waits for interrupted work
 
 By default, Workable uses `UseShutdownGracePeriodRatio(0.8)`. That means hosted systems get 80% of the host shutdown timeout unless an explicit grace period is configured.
 
+The grace period bounds cooperative interruption. Allow additional shutdown time for workflow child receipts already being saved and for the final durability flush. The stop request's cancellation token can interrupt that wait.
+
 ## Startup Configuration
 
 System-wide limits are configured only at startup on `IWorkSystemBuilder`.

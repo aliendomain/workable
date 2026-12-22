@@ -19,9 +19,7 @@ internal sealed class RecurringWorkerExecutionStrategy(
             var recurrence = worker.GetConfiguration().Recurrence;
             if (!recurrence.IsEnabled)
             {
-                var stoppedStatus = worker.CompleteStoppedRecurrence();
-                this.WorkerEvents.CompletionRecorded(worker, stoppedStatus);
-                return worker.ToCompletion(stoppedStatus);
+                return this.StopRecurrence(worker, cancellationToken);
             }
 
             var attemptLoop = await this.ExecuteAttemptLoop(worker, cancellationToken);
@@ -38,7 +36,7 @@ internal sealed class RecurringWorkerExecutionStrategy(
 
             consecutiveFailures = result.HasErrors ? consecutiveFailures + 1 : 0;
             var shouldContinue = ShouldContinue(recurrence, result.HasErrors, consecutiveFailures, out var circuitOpened);
-            var due = DateTimeOffset.UtcNow + recurrence.Interval;
+            var due = worker.DeadlineClock.GetUtcNow() + recurrence.Interval;
             if (shouldContinue)
             {
                 await worker.PersistProgress(WorkerState.Waiting, 0, consecutiveFailures, cancellationToken, due);
@@ -46,9 +44,11 @@ internal sealed class RecurringWorkerExecutionStrategy(
 
             var status = worker.CompleteRecurringIteration(result, shouldContinue, due);
 
-            if (!shouldContinue)
+            // A pause or cancellation can win while the executor is returning its result.
+            // Only announce the transition the record actually made.
+            if (status is WorkCompletionStatus.Paused or WorkCompletionStatus.Canceled || !shouldContinue)
             {
-                if (circuitOpened && recurrence.RaiseCircuitBreakerOpenedEvent)
+                if (status == WorkCompletionStatus.Failed && circuitOpened && recurrence.RaiseCircuitBreakerOpenedEvent)
                 {
                     this.WorkerEvents.RecurrenceCircuitOpened(worker);
                 }
@@ -70,9 +70,7 @@ internal sealed class RecurringWorkerExecutionStrategy(
             recurrence = worker.GetConfiguration().Recurrence;
             if (!recurrence.IsEnabled)
             {
-                var stoppedStatus = worker.CompleteStoppedRecurrence();
-                this.WorkerEvents.CompletionRecorded(worker, stoppedStatus);
-                return worker.ToCompletion(stoppedStatus);
+                return this.StopRecurrence(worker, cancellationToken);
             }
 
             await worker.WaitForRecurrenceInterval(recurrence.Interval, cancellationToken);
@@ -80,16 +78,24 @@ internal sealed class RecurringWorkerExecutionStrategy(
             recurrence = worker.GetConfiguration().Recurrence;
             if (!recurrence.IsEnabled)
             {
-                var stoppedStatus = worker.CompleteStoppedRecurrence();
-                this.WorkerEvents.CompletionRecorded(worker, stoppedStatus);
-                return worker.ToCompletion(stoppedStatus);
+                return this.StopRecurrence(worker, cancellationToken);
             }
 
-            if (!this.IterationTransitions.TryBeginNextRecurringIteration(worker))
+            if (!this.IterationTransitions.TryBeginNextRecurringIteration(worker, cancellationToken))
             {
                 return worker.ToCompletion(WorkerStateMachine.CompletionStatusFor(worker.State));
             }
         }
+    }
+
+    private WorkCompletion StopRecurrence(WorkerRecord worker, CancellationToken executionToken)
+    {
+        var status = worker.CompleteStoppedRecurrence(executionToken);
+        if (status != WorkCompletionStatus.Invalid)
+        {
+            this.WorkerEvents.CompletionRecorded(worker, status);
+        }
+        return worker.ToCompletion(status);
     }
 
     private static bool ShouldContinue(

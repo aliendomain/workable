@@ -18,6 +18,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Workable" />
     <InternalsVisibleTo Include="Workable.SignalR" />
+    <InternalsVisibleTo Include="Workable.SqlServer" />
+    <InternalsVisibleTo Include="Workable.SqlServer.Tests" />
     <InternalsVisibleTo Include="Workable.Tests" />
   </ItemGroup>
 

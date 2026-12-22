@@ -109,7 +109,9 @@ public interface IWorkExecutionContext
     void AllowFailedWorkerAutoCancel(TimeSpan? autoCancelAfter = null);
 
     /// <summary>
-    /// Completes the worker durably within a store-specific transaction.
+    /// Stages completion within a store-specific transaction. Commit before returning success
+    /// and roll back on error. Workflow children require an <see cref="IWorkflowChildCompletionTransaction"/>.
+    /// DispatchEach sources must supply their successful result, including output, before commit.
     /// </summary>
     /// <param name="transaction">The store-specific durability transaction to complete within.</param>
     /// <param name="cancellationToken">A token that cancels the durable completion operation.</param>
