@@ -6,6 +6,58 @@ namespace Workable.Tests;
 public sealed partial class WorkableSqlServerPersistenceTests
 {
     [Fact]
+    public async Task PollAgainAfterTheDispatchWakeSkipsALockedChild()
+    {
+        await using var db = await this.OpenConnection();
+        await Execute(db, ExecutionLedger);
+        ServiceProvider Host() => this.ScheduleStore(WorkerState.Paused)
+            .AddWorkableSystem("races", b => TransactionGraph(b, this.ConnectionString, output: true))
+            .BuildServiceProvider();
+        await using var parent = Host();
+        await using var peer = Host();
+        Store(parent).YieldNextClaim = true;
+        var store = Store(peer);
+        var system = SystemOf(peer);
+        store.YieldNextClaim = true;
+        await system.Start();
+        await SystemOf(parent).Start();
+        try
+        {
+            var id = await StartCharge(parent);
+            var skipped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using (var transaction = (Microsoft.Data.SqlClient.SqlTransaction)await db.BeginTransactionAsync())
+            {
+                await using var command = db.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    SELECT WorkerId FROM workable.WorkQueueEntries WITH (ROWLOCK, XLOCK, INDEX(PK_WorkableWorkQueueEntries))
+                    WHERE WorkerId = @id;
+                    """;
+                AddParameter(command, "@id", id.Value);
+                Assert.Equal(id.Value, (Guid)(await command.ExecuteScalarAsync())!);
+                store.AfterEmptyReadyClaim = () => skipped.TrySetResult();
+                store.YieldNextClaim = false;
+                system.Queue.NotifyDurableWorkAvailable();
+                await skipped.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Null(await system.Query.Worker(id));
+                await transaction.RollbackAsync();
+            }
+
+            // No second wake. Fallback polling must discover the original child.
+            await TestEventually.Until(async () => (await ScheduleRow(Store(parent))).ChildReceipts.Any(r => r.WorkerId == id),
+                "The remote reader did not reclaim the skipped child.");
+            Store(parent).YieldNextClaim = false;
+            SystemOf(parent).Queue.NotifyDurableWorkAvailable();
+            await AssertChargeCompleted(parent, db, id, output: true);
+        }
+        finally
+        {
+            await system.Stop();
+            await SystemOf(parent).Stop();
+        }
+    }
+
+    [Fact]
     public async Task ReplacedLeaseCannotPublishOrDeleteTheReplacementQueueRow()
     {
         await using var db = await this.OpenConnection();

@@ -213,8 +213,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         }
         finally
         {
-            foreach (var p in new[] { original, upgrade, rollback })
-                if (SystemOf(p).State == WorkSystemState.Started) await SystemOf(p).Stop();
+            await StopStartedSystems(new[] { original, upgrade, rollback }.Select(SystemOf));
         }
     }
 
@@ -359,8 +358,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         finally
         {
             inserted.Release();
-            foreach (var p in new[] { parent, peer, changed })
-                if (SystemOf(p).State == WorkSystemState.Started) await SystemOf(p).Stop();
+            await StopStartedSystems(new[] { parent, peer, changed }.Select(SystemOf));
         }
     }
 }

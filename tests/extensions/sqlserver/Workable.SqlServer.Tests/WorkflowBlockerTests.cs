@@ -78,9 +78,8 @@ public sealed partial class WorkableSqlServerPersistenceTests
         var replacement = second.GetRequiredService<IWorkSystemRegistry>().Default;
         store = second.GetRequiredService<IWorkPersistenceStore>();
         await replacement.Start();
-        foreach (var key in order[split..])
+        foreach (var worker in order[split..].Select(key => graph.Original[key.ToString()]))
         {
-            var worker = graph.Original[key.ToString()];
             await WaitForWorkerState(replacement, worker.Id, worker.State);
         }
         await graph.Check(replacement, run, store);

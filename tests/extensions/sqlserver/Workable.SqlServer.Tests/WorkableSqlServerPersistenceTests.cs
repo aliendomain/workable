@@ -9319,6 +9319,7 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
         public Func<WorkflowRunPersistenceRecord, Task>? OnRestore { get; set; }
         public Func<WorkflowRunPersistenceRecord, Task>? AfterScopedRead { get; set; }
         public Func<Task>? BeforeClaimReady { get; set; }
+        public Action? AfterEmptyReadyClaim { get; set; }
         public Action<WorkApprovalRecord, bool>? ApprovalSaveBoundary { get; set; }
         public Func<Task>? BeforeApproval { get; set; }
 
@@ -9460,11 +9461,14 @@ WHERE entries.SubjectValue = N'{Escape(subjectValue)}'
             if (this.ClaimOne) request = request with { BatchSize = 1 };
             var batch = sql.ClaimReady(request, token);
             if (this.OrderClaimsByName) batch = OrderBatch(batch, e => e.DefinitionName);
+            var empty = true;
             await foreach (var entry in batch)
             {
+                empty = false;
                 this.YieldNextClaim = this.YieldToSecondHost;
                 yield return entry;
             }
+            if (empty) this.AfterEmptyReadyClaim?.Invoke();
         }
         public Task RenewLeases(IReadOnlyList<WorkQueueDurabilityLease> leases, TimeSpan duration, CancellationToken token)
             => sql.RenewLeases(leases, duration, token);

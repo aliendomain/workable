@@ -114,7 +114,9 @@ public sealed partial class WorkableSqlServerPersistenceTests
             return result;
         }, c =>
         {
-            c.QueueDurably();
+            // A READPAST claim can skip a locked row. Allow another poll
+            // within the observation window, including on a remote host.
+            c.QueueDurably(fallbackPollingInterval: TimeSpan.FromSeconds(1));
             if (transactional) c.CompleteDurably();
             else c.ConfigureRetention(TimeSpan.FromMilliseconds(250));
             if (finish is not null) c.RetryTransientFailures(1, TimeSpan.FromMilliseconds(10), TimeSpan.Zero);
@@ -229,8 +231,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         finally
         {
             foreach (var gate in gates.Values) gate.Release();
-            foreach (var host in new[] { a, b, parent })
-                if (SystemOf(host).State == WorkSystemState.Started) await SystemOf(host).Stop();
+            await StopStartedSystems(new[] { a, b, parent }.Select(SystemOf));
         }
     }
 

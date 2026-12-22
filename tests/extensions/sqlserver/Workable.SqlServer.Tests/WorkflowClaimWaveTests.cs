@@ -143,11 +143,11 @@ public sealed partial class WorkableSqlServerPersistenceTests
                     var runs = new Dictionary<WorkflowRunId, WorkflowRunPersistenceRecord>();
                     await foreach (var saved in Store(source).ListWorkflowRuns(new("races"), default))
                         runs[saved.RunId] = saved;
-                    foreach (var id in ids)
-                    {
-                        if (runs.TryGetValue(id, out var row) || purged.TryGetValue(id, out row))
-                            receipts.AddRange(row.ChildReceipts.Where(c => c.State == WorkerState.Completed).Select(c => c.WorkerId));
-                    }
+                    var visibleRuns = ids.Select(id => runs.GetValueOrDefault(id) ?? purged.GetValueOrDefault(id))
+                        .OfType<WorkflowRunPersistenceRecord>();
+                    receipts.AddRange(visibleRuns.SelectMany(row => row.ChildReceipts)
+                        .Where(c => c.State == WorkerState.Completed)
+                        .Select(c => c.WorkerId));
                     return receipts.Count >= width;
                 }, "Expected one completed receipt per claimed child.");
                 var verified = Stopwatch.GetElapsedTime(start);

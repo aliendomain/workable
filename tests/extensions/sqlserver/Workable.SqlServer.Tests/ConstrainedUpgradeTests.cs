@@ -50,7 +50,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
                     calls.Enqueue((version, context.WorkerId, cursor?.Offset));
                     if (version == 2) await hold.Hold(token);
                     return WorkExecutionResult.Success();
-                }, c => c.QueueDurably(fallbackPollingInterval: TimeSpan.FromMinutes(1))
+                }, c => c.QueueDurably(fallbackPollingInterval: writer ? TimeSpan.FromSeconds(1) : TimeSpan.FromMinutes(1))
                     .EnableCheckpoints().LifecycleVersion(version)
                     .LimitConcurrency(1, scope: scope, blockingMode: WorkConcurrencyBlockingMode.WhileExecuting,
                         limitReachedBehavior: WorkConcurrencyLimitReachedBehavior.DeferStart));
@@ -276,8 +276,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         finally
         {
             running.Release();
-            foreach (var system in new[] { writer, upgraded, compatible })
-                if (system.State == WorkSystemState.Started) await system.Stop();
+            await StopStartedSystems([writer, upgraded, compatible]);
         }
     }
 

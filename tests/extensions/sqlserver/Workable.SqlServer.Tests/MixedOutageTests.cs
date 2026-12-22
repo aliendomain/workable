@@ -182,9 +182,11 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 await Scalar<int>(db, "SELECT COUNT(*) FROM dbo.ExternalEffects;") == 1);
             await TestEventually.Until(async () => await Scalar<int>(db,
                 "SELECT COUNT(*) FROM workable.WorkQueueEntries WHERE Disposition = 'Failed';") == 1);
+            // Close claims before adding the backlog. An in-flight limited
+            // claim must not consume the one batch reserved for the charge.
+            Store(seed).YieldNextClaim = Store(old).YieldNextClaim = Store(old).YieldToSecondHost = true;
             for (var i = 0; i < 4; i++) limited.Add(await Enqueue("limited"));
 
-            Store(seed).YieldNextClaim = Store(old).YieldNextClaim = Store(old).YieldToSecondHost = true;
             await SystemOf(seed).Start();
             var charge = await StartCharge(seed);
             Store(old).YieldNextClaim = false;
@@ -262,9 +264,8 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 WorkerSnapshot? current = null;
                 await TestEventually.Until(async () =>
                 {
-                    foreach (var provider in replacements)
+                    foreach (var system in replacements.Select(SystemOf))
                     {
-                        var system = SystemOf(provider);
                         var worker = await (await system.CreateSession(Reviewer("checker"))).Query.Worker(id);
                         if (worker?.State != state) continue;
                         owner = system;
@@ -377,8 +378,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
             workload.Stale.TrySetResult();
             workload.Slot.Release();
             foreach (var gate in ready) gate.Release();
-            foreach (var p in new[] { old, seed, a, b })
-                if (SystemOf(p).State == WorkSystemState.Started) await SystemOf(p).Stop();
+            await StopStartedSystems(new[] { old, seed, a, b }.Select(SystemOf));
         }
     }
 }

@@ -86,6 +86,12 @@ public sealed partial class WorkableSqlServerPersistenceTests
         }
     }
 
+    private static async Task StopStartedSystems(IEnumerable<IWorkSystem> systems)
+    {
+        foreach (var system in systems.Where(s => s.State == WorkSystemState.Started))
+            await system.Stop();
+    }
+
     private static IWorkSystem SystemOf(ServiceProvider provider) => provider.GetRequiredService<IWorkSystemRegistry>().Default;
 
     private static FaultingSqlLifecycleStore Store(ServiceProvider provider) =>
@@ -299,8 +305,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
             foreach (var gate in writes) gate.Release();
             lastReceipt.Release();
             expansion.Release();
-            foreach (var host in hosts.Append(SystemOf(replacement)))
-                if (host.State == WorkSystemState.Started) await host.Stop();
+            await StopStartedSystems(hosts.Append(SystemOf(replacement)));
         }
     }
 }

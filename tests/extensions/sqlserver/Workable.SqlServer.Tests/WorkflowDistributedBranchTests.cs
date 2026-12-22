@@ -40,7 +40,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
                 {
                     calls.Enqueue((input!.ToValue<string>()!, context.WorkerId, owner));
                     return Task.FromResult(WorkExecutionResult.Success());
-                }, c => c.QueueDurably());
+                }, c => c.QueueDurably(fallbackPollingInterval: TimeSpan.FromSeconds(1)));
 
                 void Branch(IWorkflowBuilder plan, string side)
                 {
@@ -253,8 +253,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         {
             dispatch.Release();
             foreach (var gate in leafWrites) gate.Release();
-            foreach (var host in new[] { one, two, third, seed })
-                if (SystemOf(host).State == WorkSystemState.Started) await SystemOf(host).Stop();
+            await StopStartedSystems(new[] { one, two, third, seed }.Select(SystemOf));
         }
     }
 }

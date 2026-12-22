@@ -258,8 +258,7 @@ public sealed partial class WorkableSqlServerPersistenceTests
         finally
         {
             delayed.Release();
-            foreach (var system in new[] { peer, parent, SystemOf(upgrade) })
-                if (system.State == WorkSystemState.Started) await system.Stop();
+            await StopStartedSystems([peer, parent, SystemOf(upgrade)]);
         }
     }
 

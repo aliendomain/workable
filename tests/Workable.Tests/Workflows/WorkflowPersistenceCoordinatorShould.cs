@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Workable;
 
@@ -304,15 +305,19 @@ public sealed class WorkflowPersistenceCoordinatorShould
             },
         };
         var coordinator = new WorkflowPersistenceCoordinator(store, run.WorkSystemName);
-        var payload = RememberPayload(coordinator, run);
+        coordinator.RestoreRevision(run);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var checkpoints = Assert.IsType<ConcurrentDictionary<WorkflowRunId, WorkflowRunPersistenceRecord?>>(
+            typeof(WorkflowPersistenceCoordinator).GetField("checkpoints", flags)!.GetValue(coordinator));
+        Assert.Same(run, checkpoints[run.RunId]);
         var first = coordinator.UpsertRun(run, default);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var queued = coordinator.UpsertRun(run, default);
         release.TrySetResult();
         await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => first);
         await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => queued);
-        GC.Collect();
-        Assert.False(payload.IsAlive);
+        // Inspect the retired entry directly. It must keep only the key as a fence.
+        Assert.Null(checkpoints[run.RunId]);
         // A new insert at revision zero could resurrect a run deleted by the winner.
         await Assert.ThrowsAsync<WorkflowPersistenceConflictException>(() => coordinator.DeleteRun(run.RunId, default));
         Assert.Empty(store.DeletedRuns);
@@ -321,14 +326,6 @@ public sealed class WorkflowPersistenceCoordinatorShould
         coordinator.RestoreRevision(run);
         await coordinator.DeleteRun(run.RunId, default);
         Assert.Equal(run.RunRevision, Assert.Single(store.DeletedRuns).RunRevision);
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static WeakReference RememberPayload(WorkflowPersistenceCoordinator coordinator, WorkflowRunPersistenceRecord run)
-        {
-            var output = WorkOutput.FromValue("checkpoint only");
-            coordinator.RestoreRevision(run with { ChildReceipts = [run.ChildReceipts[0] with { Output = output }] });
-            return new WeakReference(output);
-        }
     }
 
     [Theory]

@@ -165,7 +165,7 @@ internal sealed class WorkflowTopology
         {
             if (durable)
             {
-                config.QueueDurably();
+                config.QueueDurably(fallbackPollingInterval: TimeSpan.FromSeconds(1));
             }
         });
 
