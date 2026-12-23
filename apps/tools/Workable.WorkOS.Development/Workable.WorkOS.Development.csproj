@@ -3,7 +3,11 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <IsPackable>false</IsPackable>
+    <IsPackable>true</IsPackable>
+    <InformationalVersion>$(PackageVersion)</InformationalVersion>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>workos-dev</ToolCommandName>
+    <Description>Workable WorkOS development identity simulator and local Studio gateway.</Description>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />

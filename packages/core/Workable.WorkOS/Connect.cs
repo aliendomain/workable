@@ -10,13 +10,24 @@ using Microsoft.IdentityModel.Tokens;
 namespace Workable;
 
 /// <summary>Verified provenance for one call. Client is the original application, ActingClient the latest exchanger.</summary>
-public sealed record WorkOSIdentity(string Issuer, string Organization, string User, string Client, string ActingClient);
+public sealed record WorkOSIdentity(string Issuer, string Organization, string User, string Client, string ActingClient, string? Delegation = null, bool IsMachine = false);
+internal sealed record Machine(string Organization, string Audience, string Path, string[] Scopes);
 
 internal sealed record Audience(string Resource, string[] Clients);
 internal sealed record Destination(string Resource, string[] Scopes);
-internal sealed record ConnectOptions(string Authority, string Organization, string ClientId, string ClientSecret,
+internal sealed record ConnectOptions(string Authority, string? Organization, string ClientId, string ClientSecret,
     string ApiKey, Audience[] Audiences)
 {
+    // Allow configuration binding when only the organization allowlist is supplied.
+    public ConnectOptions() : this("", null, "", "", "", []) { }
+    public string[] Organizations { get; init; } = [];
+    public Dictionary<string,Machine> Machines { get; init; } = [];
+    public int MaxDepth { get; init; } = 4;
+    public int TimeoutSeconds { get; init; } = 10;
+    public int MaxConcurrency { get; init; } = 32;
+    internal bool Accepts(string org) => Organization == org || Organizations.Contains(org, StringComparer.Ordinal);
+    internal string Actor(WorkOSIdentity id) => id.IsMachine ? $"service:{id.Organization}:{id.Client}"
+        : Organizations.Length > 0 ? $"user:{id.Organization}:{id.User}" : id.User;
     public Dictionary<string,Destination> Destinations { get; init; } = [];
     public int PermissionCacheSeconds { get; init; }
     internal string Api => new Uri(Authority).IsLoopback ? Authority : "https://api.workos.com";
@@ -26,8 +37,17 @@ internal sealed record ConnectOptions(string Authority, string Organization, str
         var issuer = Address(Authority);
         if (issuer.GetLeftPart(UriPartial.Authority) != Authority || issuer.IsLoopback && !development ||
             PermissionCacheSeconds is < 0 or > 300 || Audiences.Length == 0 ||
-            new[] { Organization, ClientId, ClientSecret, ApiKey }.Any(string.IsNullOrWhiteSpace))
+            MaxDepth is < 1 or > 16 || TimeoutSeconds is < 1 or > 120 || MaxConcurrency is < 1 or > 1024 ||
+            (string.IsNullOrWhiteSpace(Organization) == (Organizations.Length == 0)) ||
+            Organizations.Any(id => string.IsNullOrWhiteSpace(id) || id.Contains(':')) || Organization?.Contains(':') == true ||
+            new[] { ClientId, ClientSecret, ApiKey }.Any(string.IsNullOrWhiteSpace))
             throw new InvalidOperationException("Invalid WorkOS host configuration.");
+        foreach (var (client,machine) in Machines)
+        {
+            if (!Accepts(machine.Organization) || string.IsNullOrWhiteSpace(client) || string.IsNullOrWhiteSpace(machine.Audience)
+                || !machine.Path.StartsWith('/') || machine.Scopes.Length == 0 || machine.Scopes.Any(string.IsNullOrWhiteSpace))
+                throw new InvalidOperationException("Invalid WorkOS service binding.");
+        }
         foreach (var (audience, chains) in Audiences)
         {
             Address(audience);
@@ -60,12 +80,16 @@ public static class WorkOSRegistration
         var options = section.Get<ConnectOptions>() ?? throw new InvalidOperationException("WorkOS configuration required.");
         options.Validate(environment.IsDevelopment());
         services.AddSingleton(options);
+        services.AddHttpContextAccessor();
+        services.AddSingleton<ProviderCapacity>();
+        services.AddTransient<ProviderHandler>();
         services.AddSingleton<Permissions>();
+        services.AddSingleton<IWorkOSPermissionCache>(sp=>sp.GetRequiredService<Permissions>());
         services.AddMemoryCache();
         services.AddHttpClient("workos-connect", c => {
-            c.Timeout = TimeSpan.FromSeconds(10);
+            c.Timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
             c.MaxResponseContentBufferSize = 262144;
-        }).RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
+        }).AddHttpMessageHandler<ProviderHandler>().RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
             new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
         services.AddAuthentication("Bearer").AddJwtBearer(o =>
         {
@@ -75,9 +99,19 @@ public static class WorkOSRegistration
             o.IncludeErrorDetails = false;
             o.TokenValidationParameters = new TokenValidationParameters
             {
-                ValidIssuer = options.Authority, ValidAudiences = options.Audiences.Select(x => x.Resource),
+                ValidIssuer = options.Authority, ValidAudiences = options.Audiences.Select(x => x.Resource).Concat(options.Machines.Values.Select(x=>x.Audience)),
                 IgnoreTrailingSlashWhenValidatingAudience = false,
                 ValidAlgorithms = [SecurityAlgorithms.RsaSha256], ClockSkew = TimeSpan.Zero
+            };
+            o.Events.OnAuthenticationFailed = failure =>
+            {
+                WorkOSDiagnostics.Report("authentication",failure.Exception is SecurityTokenExpiredException ? "expired" : "invalid_token");
+                return Task.CompletedTask;
+            };
+            o.Events.OnForbidden = _ =>
+            {
+                WorkOSDiagnostics.Report("authorization","forbidden");
+                return Task.CompletedTask;
             };
             o.Events.OnTokenValidated = Authenticate;
         });
@@ -99,19 +133,24 @@ public static class WorkOSRegistration
         {
             var principal = context.Principal!;
             var identity = Verify(principal, options, http.Request.Path);
-            var granted = await services.GetRequiredService<Permissions>().For(identity.User, http.RequestAborted);
-            var groups = Required(principal, "scope").Split(' ').Intersect(granted, StringComparer.Ordinal);
+            var granted = identity.IsMachine ? options.Machines[identity.Client].Scopes
+                : await services.GetRequiredService<Permissions>().For(identity.Organization,identity.User, http.RequestAborted);
+            var groups = Required(principal, "scope").Split(' ').Intersect(granted, StringComparer.Ordinal).ToArray();
             // Never pass raw scopes, JWT roles, alternate identities or arbitrary group claims through.
             var claims = new ClaimsIdentity("Bearer");
-            claims.AddClaim(new("sub", identity.User));
+            var actor = options.Actor(identity);
+            claims.AddClaim(new("sub", actor));
+            http.Features.Set(new WorkOSContext(identity,actor,Array.AsReadOnly(groups)));
+            WorkOSDiagnostics.Report("authentication",identity.IsMachine ? "machine" : "user");
             foreach (var group in groups) claims.AddClaim(new("roles", group));
             context.Principal = new ClaimsPrincipal(claims);
             var bearer = http.Request.Headers.Authorization.ToString()["Bearer ".Length..].Trim();
             http.Features.Set(new WorkOSSession(identity, options, services.GetRequiredService<IHttpClientFactory>(),
-                bearer, context.SecurityToken.ValidTo, http.RequestAborted));
+                bearer, context.SecurityToken.ValidTo, http.RequestAborted) {Scopes=Required(principal,"scope").Split(' ')});
         }
         catch (Exception) when (!http.RequestAborted.IsCancellationRequested)
         {
+            WorkOSDiagnostics.Report("authentication","rejected");
             context.Fail("Invalid WorkOS identity or permissions.");
         }
     }
@@ -122,13 +161,21 @@ public static class WorkOSRegistration
         var subject = Required(user, "sub");
         var client = Required(user, "client_id");
         var audience = Required(user, "aud");
-        _ = Required(user, "sid");
-        if (Required(user, "iss") != options.Authority || org != options.Organization)
-            throw new UnauthorizedAccessException();
+        if (subject.Contains(':') || Required(user, "iss") != options.Authority || !options.Accepts(org))
+            throw Deny("issuer_or_organization");
+        if (!user.HasClaim(c => c.Type == "sid"))
+        {
+            if (subject != client || !options.Machines.TryGetValue(client,out var machine) ||
+                machine.Organization != org || audience != machine.Audience ||
+                !path.StartsWithSegments(machine.Path) || user.HasClaim(c=>c.Type=="act"))
+                throw Deny("machine");
+            return new(options.Authority,org,subject,client,client,IsMachine:true);
+        }
+        _ = Required(user,"sid");
         // A separate resource for the built-in MCP endpoint must never authorize ordinary HTTP calls.
         var selected = options.Audiences.Single(a => path.StartsWithSegments(
             new PathString(new Uri(a.Resource).AbsolutePath.TrimEnd('/'))));
-        if (selected.Resource != audience) throw new UnauthorizedAccessException();
+        if (selected.Resource != audience) throw Deny("audience");
         var allowed = selected.Clients;
         List<string> chain = [client];
         if (user.FindAll("act").SingleOrDefault() is { } actor)
@@ -138,12 +185,19 @@ public static class WorkOSRegistration
             {
                 var id = current.GetProperty("sub").GetString();
                 if (string.IsNullOrWhiteSpace(id) || id.Contains('>')) throw new UnauthorizedAccessException();
+                if (chain.Count > options.MaxDepth) throw Deny("depth");
                 chain.Insert(1, id);
             } while (current.TryGetProperty("act", out current));
         }
         if (client.Contains('>') || !allowed.Contains(string.Join('>', chain), StringComparer.Ordinal))
-            throw new UnauthorizedAccessException();
-        return new(options.Authority, org, subject, client, chain[^1]);
+            throw Deny("client");
+        return new(options.Authority, org, subject, client, chain[^1], chain.Count>1 ? string.Join('>',chain) : null);
+    }
+
+    private static UnauthorizedAccessException Deny(string reason)
+    {
+        WorkOSDiagnostics.Report("authorization",reason);
+        return new UnauthorizedAccessException();
     }
 
     private static string Required(ClaimsPrincipal user, string claim)

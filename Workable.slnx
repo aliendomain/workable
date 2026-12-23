@@ -51,6 +51,7 @@
     <File Path="docs/guides/getting-started.md" />
     <File Path="docs/guides/queueing.md" />
     <File Path="docs/guides/registration.md" />
+    <File Path="docs/guides/releasing.md" />
     <File Path="docs/guides/workos.md" />
   </Folder>
   <Folder Name="/Docs/Guides/Configuration/">

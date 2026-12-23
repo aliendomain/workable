@@ -26,7 +26,14 @@ builder.Logging.AddFilter("Workable", LogLevel.Information);
 
 await using var samplePersistence = await SampleSqlServerPersistenceTarget.Resolve();
 
-builder.Services
+var useConnect = builder.Configuration.GetSection("WorkOS").Exists();
+if (useConnect)
+{
+    builder.Services.AddWorkableWorkOS(builder.Configuration.GetSection("WorkOS"),builder.Environment);
+    builder.Services.AddAuthorizationBuilder().SetFallbackPolicy(
+        new Microsoft.AspNetCore.Authorization.AuthorizationPolicyBuilder().RequireAuthenticatedUser().Build());
+}
+else builder.Services
     .AddAuthentication(SampleFakeAuthenticationHandler.SchemeName)
     .AddScheme<AuthenticationSchemeOptions, SampleFakeAuthenticationHandler>(
         SampleFakeAuthenticationHandler.SchemeName,
@@ -517,7 +524,8 @@ app.Use(async (context, next) =>
     }
 });
 
-app.UseCors(sampleCorsPolicy);
+if (!useConnect) app.UseCors(sampleCorsPolicy);
+if (!useConnect)
 app.Use((context, next) =>
 {
     if (!SampleFakeAuth.TryApplyPathProfile(context))
@@ -533,7 +541,7 @@ app.UseWorkableSignalRAccessTokens();
 app.UseAuthentication();
 app.UseAuthorization();
 
-app.MapGet("/", (HttpContext context) =>
+if (!useConnect) app.MapGet("/", (HttpContext context) =>
 {
     var requestHost = string.IsNullOrWhiteSpace(context.Request.Host.Value)
         ? $"localhost:{sampleHttpPort}"
@@ -1574,9 +1582,14 @@ sampleWorkload.MapPost("/force-cancel", async (
     });
 });
 
-app.MapWorkableApi("/workable");
-app.MapWorkableMcp();
-app.MapWorkableSignalR("/workable/realtime");
+if (useConnect)
+{
+    app.MapGet("/workable/identity", (HttpContext http) => http.Features.Get<WorkOSContext>())
+        .RequireAuthorization();
+}
+app.MapWorkableApi("/workable",useHostFallbackPolicy:useConnect);
+app.MapWorkableMcp(useHostFallbackPolicy:useConnect);
+app.MapWorkableSignalR("/workable/realtime",useHostFallbackPolicy:useConnect);
 
 await app.RunAsync();
 

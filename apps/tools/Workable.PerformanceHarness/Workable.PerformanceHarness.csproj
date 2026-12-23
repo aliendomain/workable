@@ -20,6 +20,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../../packages/core/Workable.WorkOS/Workable.WorkOS.csproj" />
     <ProjectReference Include="..\..\..\packages\core\Workable.AspNetCore\Workable.AspNetCore.csproj" />
     <ProjectReference Include="..\..\..\packages\extensions\sqlserver\Workable.SqlServer\Workable.SqlServer.csproj" />
     <ProjectReference Include="..\..\..\packages\core\Workable\Workable.csproj" />

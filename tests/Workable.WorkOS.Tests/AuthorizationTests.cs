@@ -38,7 +38,9 @@ public sealed class AuthorizationTests
         Assert.Throws<InvalidOperationException>(()=>builder.Services.AddWorkableWorkOS(config.GetSection("Missing"),builder.Environment));
         const string authority="https://localhost:7273";
         config.AddInMemoryCollection(new Dictionary<string,string?>{
-            ["Connect:Authority"]=authority, ["Connect:Organization"]="org",["Connect:ClientId"]="service",
+            ["Connect:Authority"]=authority, ["Connect:Organizations:0"]="org", ["Connect:Organizations:1"]="tenant",
+            ["Connect:Machines:batch:Organization"]="org", ["Connect:Machines:batch:Audience"]="environment",
+            ["Connect:Machines:batch:Path"]="/api", ["Connect:Machines:batch:Scopes:0"]="submit",["Connect:ClientId"]="service",
             ["Connect:ClientSecret"]="demo",["Connect:ApiKey"]="testing",["Connect:Audiences:0:Resource"]=Resource,
             ["Connect:Audiences:0:Clients:0"]="browser"});
         builder.Services.AddWorkableSystem(b=>b.StartWithHost().RequireAuthorization());
@@ -55,6 +57,9 @@ public sealed class AuthorizationTests
         app.UseAuthorization();
         app.MapGet("/api/me",(System.Security.Claims.ClaimsPrincipal principal)=>
             string.Join(",",principal.FindAll("roles").Select(c=>c.Value))).RequireAuthorization();
+        app.MapGet("/api/actor",(Microsoft.AspNetCore.Http.HttpContext http)=>
+            http.Features.Get<WorkOSContext>()!.ActorId).RequireAuthorization();
+        app.MapGet("/api/admin",()=>"ok").RequireAuthorization(p=>p.RequireClaim("roles","admin"));
         await app.StartAsync();
         using var c=app.GetTestClient();
         void Login(string org,string audience,int minutes)
@@ -64,6 +69,13 @@ public sealed class AuthorizationTests
               expires:DateTime.UtcNow.AddMinutes(minutes),signingCredentials:new(key,SecurityAlgorithms.RsaSha256));
             c.DefaultRequestHeaders.Authorization=new("Bearer",new JwtSecurityTokenHandler().WriteToken(jwt));
         }
+        var batch = new JwtSecurityToken(authority,"environment",[new Claim("sub","batch"),new("org_id","org"),
+            new("client_id","batch"),new("scope","submit admin")],expires:DateTime.UtcNow.AddMinutes(1),
+            signingCredentials:new(key,SecurityAlgorithms.RsaSha256));
+        c.DefaultRequestHeaders.Authorization=new("Bearer",new JwtSecurityTokenHandler().WriteToken(batch));
+        Assert.Equal("service:org:batch",await c.GetStringAsync("/api/actor"));
+        Assert.Equal("submit",await c.GetStringAsync("/api/me"));
+        Assert.Equal(HttpStatusCode.Forbidden,(await c.GetAsync("/api/admin")).StatusCode);
         Login("org",Resource,-1);
         Assert.Equal(HttpStatusCode.Unauthorized,(await c.GetAsync("/api/me")).StatusCode);
         Login("org",Resource+"/other",1);
@@ -73,6 +85,7 @@ public sealed class AuthorizationTests
         Assert.Equal(0,remote.Calls);
         Login("org",Resource,1);
         Assert.Equal("read",await c.GetStringAsync("/api/me"));
+        Assert.Equal("user:org:alice",await c.GetStringAsync("/api/actor"));
         remote.Status="inactive";
         Assert.Equal(HttpStatusCode.Unauthorized,(await c.GetAsync("/api/me")).StatusCode);
     }

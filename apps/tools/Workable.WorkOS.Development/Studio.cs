@@ -17,6 +17,7 @@ internal static class Studio
         string Need(string key) => config[key] ?? throw new InvalidOperationException(key);
         var issuer = Need("Authority");
         var client = Need("ClientId");
+        var resource = Need("Resource");
         var origin = "https://localhost:" + Need("Port");
         var redirect = origin+"/auth/callback";
         var api = new Uri(Need("Api"));
@@ -38,7 +39,7 @@ internal static class Studio
             return Results.Redirect(QueryHelpers.AddQueryString(issuer+"/oauth2/authorize", new Dictionary<string,string?>
             {
                 ["response_type"]="code", ["client_id"]=client, ["redirect_uri"]=redirect, ["state"]=state,
-                ["resource"]=Need("Resource"), ["scope"]=Need("Scopes"), ["code_challenge_method"]="S256",
+                ["resource"]=resource, ["scope"]=Need("Scopes")+" offline_access", ["code_challenge_method"]="S256",
                 ["code_challenge"]=Base64UrlEncoder.Encode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
             }));
         });
@@ -51,32 +52,55 @@ internal static class Studio
             using var form = new FormUrlEncodedContent(new Dictionary<string,string>
             {
                 ["grant_type"]="authorization_code",["client_id"]=client,["client_secret"]=Need("ClientSecret"),
-                ["code"]=code,["redirect_uri"]=redirect,["code_verifier"]=verifier
+                ["code"]=code,["redirect_uri"]=redirect,["code_verifier"]=verifier,["resource"]=resource
             });
             using var response = await http.PostAsync(issuer+"/oauth2/token",form,ctx.RequestAborted);
             if (!response.IsSuccessStatusCode) return Results.Unauthorized();
             var data = await response.Content.ReadFromJsonAsync<JsonElement>(ctx.RequestAborted);
+            var session = new BrowserSession(data, resource);
+            // Opt-in interoperability check. Exercise the normal renewal path without waiting for expiry.
+            if (config.GetValue<bool>("VerifyRefresh"))
+            {
+                if (!session.HasExpectedAudience()) return Results.Unauthorized();
+                var refreshed = await session.Use(http,issuer,client,Need("ClientSecret"),false,ctx.RequestAborted,forceRefresh:true);
+                if (refreshed == null || !session.HasExpectedAudience()) return Results.Unauthorized();
+            }
             var id = Simulator.RandomId();
-            store.Set("session/"+id,data.GetProperty("access_token").GetString(),
-                new MemoryCacheEntryOptions().SetSize(1).SetAbsoluteExpiration(TimeSpan.FromMinutes(30)));
-            ctx.Response.Cookies.Append(prefix,id,Cookie(30));
+            store.Set("session/"+id,session,
+                new MemoryCacheEntryOptions().SetSize(1).SetAbsoluteExpiration(TimeSpan.FromHours(8)));
+            ctx.Response.Cookies.Append(prefix,id,Cookie(480));
             return Results.Redirect(config["Home"] ?? "/");
         });
-        app.MapPost("/auth/logout", (HttpContext ctx) =>
+        async Task<IResult> Logout(HttpContext ctx)
         {
             if (ctx.Request.Headers.Origin!=origin) return Results.BadRequest();
-            store.Remove("session/"+ctx.Request.Cookies[prefix]);
+            var key="session/"+ctx.Request.Cookies[prefix];
+            store.TryGetValue<BrowserSession>(key,out var current);
+            store.Remove(key);
             ctx.Response.Cookies.Append(prefix,"",Cookie(0));
+            if(current!=null)await current.Use(http,issuer,client,Need("ClientSecret"),true,CancellationToken.None);
             return Results.NoContent();
-        });
+        }
+        app.MapPost("/auth/logout",(Func<HttpContext,Task<IResult>>)Logout);
+        if(config.GetValue<bool>("Admin"))app.MapPost("/api/auth/logout",(Func<HttpContext,Task<IResult>>)Logout);
         app.Map("/{**path}",async (HttpContext ctx) =>
         {
             var req=ctx.Request;
-            var backend=req.Path.StartsWithSegments("/api");
-            if (!store.TryGetValue<string>("session/"+req.Cookies[prefix],out var bearer))
+            var admin=config.GetValue<bool>("Admin");
+            var backend=req.Path.StartsWithSegments("/api") || admin && req.Path.StartsWithSegments("/workable");
+            var key="session/"+req.Cookies[prefix];
+            var bearer=store.TryGetValue<BrowserSession>(key,out var session)
+                ? await session!.Use(http,issuer,client,Need("ClientSecret"),false,ctx.RequestAborted) : null;
+            if (bearer==null)
             {
                 if (backend) ctx.Response.StatusCode=401;
                 else ctx.Response.Redirect("/auth/login");
+                return;
+            }
+            // The admin UI probes for client-side credentials. The gateway owns its bearer.
+            if (admin && req.Path=="/api/auth/entra/workable-token")
+            {
+                ctx.Response.StatusCode=204;
                 return;
             }
             var get = HttpMethods.IsGet(req.Method) || HttpMethods.IsHead(req.Method);
@@ -91,8 +115,10 @@ internal static class Studio
                 return;
             }
             var host=backend?api:web;
-            var target=new Uri(host.GetLeftPart(UriPartial.Authority)+req.Path.ToUriComponent()+req.QueryString);
-            if (target.Authority!=host.Authority || backend && !target.AbsolutePath.StartsWith("/api/",StringComparison.Ordinal))
+            var path=admin && req.Path.StartsWithSegments("/api/workable",out var remainder)
+                ? new PathString("/workable")+remainder : req.Path;
+            var target=new Uri(host.GetLeftPart(UriPartial.Authority)+path.ToUriComponent()+req.QueryString);
+            if (target.Authority!=host.Authority || backend && !target.AbsolutePath.StartsWith(admin?"/workable/":"/api/",StringComparison.Ordinal))
             {
                 ctx.Response.StatusCode=400;
                 return;

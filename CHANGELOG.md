@@ -10,11 +10,11 @@ Starting with 2.0.0, all Workable packages share one [Semantic Versioning](https
 
 For example, after 2.0.0 a compatible optimization can ship as 2.0.1, a compatible new feature as 2.1.0 and a breaking change as 3.0.0. Record the date in the release notes. Historical date-based versions and their filenames stay as published in this repository.
 
-For each release, set `PackageVersion` in [Directory.Build.props](Directory.Build.props), add `releases/<version>.md` and link it below. Pass the same version to the [NuGet publish workflow](.github/workflows/publish-nuget.yml). The assembly version is managed separately.
+For each release, set `PackageVersion` in [Directory.Build.props](Directory.Build.props), add `releases/<version>.md` and link it below. After a successful main build, pass the same version to the [NuGet publish workflow](.github/workflows/publish-nuget.yml). See [local packaging and promotion](docs/guides/releasing.md) for testing and candidate selection. The assembly version is managed separately.
 
 ## Upcoming
 
-- [3.0.0](releases/3.0.0.md) - Transactional workflow results, distributed joins, cancellation of unfinished children, durable worker recovery and recurrence fixes. Includes breaking changes for transactional workflow children and a SQL Server workflow schema upgrade.
+- [3.0.0](releases/3.0.0.md) - Transactional workflow results, distributed joins, cancellation of unfinished children, durable worker recovery, recurrence fixes, WorkOS Connect, the development simulator and verified release packages. Includes breaking changes for transactional workflow children and a SQL Server workflow schema upgrade.
 
 ## Releases
 

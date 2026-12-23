@@ -2,7 +2,18 @@ namespace Workable.Development;
 
 internal static class DevelopmentHost
 {
-    public static void Main(string[] args) => Build(WebApplication.CreateBuilder(args)).Run();
+    public static void Main(string[] args)
+    {
+        if (args is ["--version"]) { Console.WriteLine(System.Reflection.CustomAttributeExtensions.GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(DevelopmentHost).Assembly)!.InformationalVersion.Split('+')[0]); return; }
+        if (args is ["start","--config",var config])
+        {
+            var builder=WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName="Development" });
+            builder.Configuration.AddJsonFile(Path.GetFullPath(config),false,false).AddEnvironmentVariables("WORKOS_DEV_");
+            Build(builder).Run();
+            return;
+        }
+        Build(WebApplication.CreateBuilder(args)).Run();
+    }
 
     internal static WebApplication Build(WebApplicationBuilder builder)
     {

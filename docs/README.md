@@ -15,6 +15,7 @@ Start with [Getting Started](guides/getting-started.md) if you are evaluating wh
 
 ## Guides
 
+- [Local NuGet feed and release promotion](guides/releasing.md) covers testing, candidate verification and publication.
 - [WorkOS Connect and the local simulator](guides/workos.md) covers identity, permissions and delegated tokens.
 
 - [Getting Started](guides/getting-started.md): package split, work author setup, host setup, queueing work, and the preferred ASP.NET Core dispatcher path for custom HTTP endpoints.
