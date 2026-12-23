@@ -40,6 +40,7 @@ See [durable worker recovery](docs/guides/configuration/worker-lifecycle.md) for
 - `Workable.Entra`: Workable actor and authorization-claim integration for ASP.NET Core hosts that already authenticate Microsoft Entra identities.
 - `Workable.Views`: shared component-view contracts and projections used by HTTP and SignalR adapters; most applications receive it transitively through `Workable.HttpApi` or `Workable.SignalR` instead of referencing it directly.
 - `Workable.HttpApi`: standard HTTP endpoints for queueing and scheduling work, querying and controlling workers, and operating workflow runs.
+- [Workable.WorkOS](docs/guides/workos.md) adds opt-in WorkOS Connect authentication, delegated access and a separate local simulator.
 - `Workable.Mcp`: MCP server adapter for authored work, worker and workflow queries, and worker and workflow actions.
 - `Workable.SignalR`: realtime worker collections, worker and workflow events, worker details, and component-view updates for ASP.NET Core clients.
 

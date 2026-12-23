@@ -5,12 +5,14 @@
   <Folder Name="/Apps/Tools/">
     <Project Path="apps/tools/Workable.PerformanceHarness/Workable.PerformanceHarness.csproj" />
     <Project Path="apps/tools/Workable.SqlServer.Cli/Workable.SqlServer.Cli.csproj" />
+    <Project Path="apps/tools/Workable.WorkOS.Development/Workable.WorkOS.Development.csproj" />
   </Folder>
   <Folder Name="/Packages/Extensions/SqlServer/">
     <Project Path="packages/extensions/sqlserver/Workable.SqlServer/Workable.SqlServer.csproj" />
     <File Path="packages/extensions/sqlserver/README.md" />
   </Folder>
   <Folder Name="/Tests/Core/">
+    <Project Path="tests/Workable.WorkOS.Tests/Workable.WorkOS.Tests.csproj" />
     <Project Path="tests/Workable.Tests/Workable.Tests.csproj" />
   </Folder>
   <Folder Name="/Tests/Extensions/SqlServer/">
@@ -49,6 +51,7 @@
     <File Path="docs/guides/getting-started.md" />
     <File Path="docs/guides/queueing.md" />
     <File Path="docs/guides/registration.md" />
+    <File Path="docs/guides/workos.md" />
   </Folder>
   <Folder Name="/Docs/Guides/Configuration/">
     <File Path="docs/guides/configuration/README.md" />
@@ -73,6 +76,7 @@
     <Project Path="packages/core/Workable.Sdk/Workable.Sdk.csproj" />
     <Project Path="packages/core/Workable.SignalR/Workable.SignalR.csproj" />
     <Project Path="packages/core/Workable.Views/Workable.Views.csproj" />
+    <Project Path="packages/core/Workable.WorkOS/Workable.WorkOS.csproj" />
     <Project Path="packages/core/Workable/Workable.csproj" />
   </Folder>
 </Solution>
