@@ -10,8 +10,27 @@ internal sealed class ConsolePanel : IDisposable
 {
     private readonly ConcurrentQueue<string> log = new();
     private readonly List<RSA> keys = new();
-    private static RsaSecurityKey NewKey() => new(RSA.Create(2048)) { KeyId=Simulator.RandomId() };
-    private volatile RsaSecurityKey active = NewKey();
+    private volatile RsaSecurityKey active;
+
+    internal ConsolePanel() => active = NewKey();
+
+    private RsaSecurityKey NewKey()
+    {
+        // Retain previous keys for requests still signing with them. Rotation holds the keys lock.
+        var rsa = RSA.Create(2048);
+        try
+        {
+            var key = new RsaSecurityKey(rsa) { KeyId = Simulator.RandomId() };
+            keys.Add(rsa);
+            return key;
+        }
+        catch
+        {
+            rsa.Dispose();
+            throw;
+        }
+    }
+
     internal RsaSecurityKey Key => active;
     internal volatile int Lifetime;
     private volatile int delay;
@@ -23,7 +42,6 @@ internal sealed class ConsolePanel : IDisposable
 
     internal void Map(WebApplication app,string issuer,Func<object> snapshot,Action clear)
     {
-        keys.Add(active.Rsa);
         app.Use(async (ctx,next) =>
         {
             if (!ctx.Request.Path.StartsWithSegments("/dev"))
@@ -67,7 +85,6 @@ internal sealed class ConsolePanel : IDisposable
                     {
                         if(keys.Count>=32) return Results.Conflict();
                         active=NewKey();
-                        keys.Add(active.Rsa);
                     }
                     break;
                 case "revoke": clear(); break;

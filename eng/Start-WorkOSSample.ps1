@@ -1,14 +1,23 @@
 #requires -Version 7.2
 [CmdletBinding()]
-param([switch]$Smoke,[string]$PlaywrightRoot="$PSScriptRoot/../apps/web/workable-admin-ui")
+param(
+    [switch]$Smoke,
+    [string]$PlaywrightRoot="$PSScriptRoot/../apps/web/workable-admin-ui",
+    [ValidateRange(1,65535)][int]$SimulatorPort=7320,
+    [ValidateRange(1,65535)][int]$ApiPort=7321,
+    [ValidateRange(1,65535)][int]$GatewayPort=7322,
+    [ValidateRange(1,65535)][int]$WebPort=3320
+)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/..").Path
 $tool="$root/apps/tools/Workable.WorkOS.Development"
 $hostDir="$root/apps/samples/Workable.SampleHost"
 $ui="$root/apps/web/workable-admin-ui"
-$sim='https://localhost:7320'
-$api='https://localhost:7321'
-$browser='https://localhost:7322'
+$ports=@($SimulatorPort,$ApiPort,$GatewayPort,$WebPort)
+if(($ports | Sort-Object -Unique).Count -ne 4){throw 'Use distinct ports for all four sample services.'}
+$sim="https://localhost:$SimulatorPort"
+$api="https://localhost:$ApiPort"
+$browser="https://localhost:$GatewayPort"
 $resource="$api/workable"
 $secret=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 $key=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
@@ -43,28 +52,28 @@ function Start-SamplePart($cwd,$exe,$arguments,$settings,$port){
     throw "Sample component on port $port did not start."
 }
 try{
-    if(Get-NetTCPConnection -State Listen|Where-Object LocalPort -in 7320,7321,7322,3320){throw 'Sample ports busy'}
+    if(Get-NetTCPConnection -State Listen|Where-Object LocalPort -in $ports){throw 'Sample ports busy'}
     if((sqllocaldb info) -notcontains 'WorkOSDemo'){sqllocaldb create WorkOSDemo}
     sqllocaldb start WorkOSDemo
     if($LASTEXITCODE){throw 'LocalDB unavailable'}
     @{Users=@{alex=@{Name='Alex';Role='operator'};guest=@{Name='Guest';Role='guest'};viewer=@{Name='Viewer';Role='viewer'}};Roles=@{operator=$roles;guest=@();viewer=@("sample.operations.read-all")}}|ConvertTo-Json -Depth 5|Set-Content $directory.FullName
-    $client=@{Mode='Simulator';Port='7320';Directory=$directory.FullName;Organization='demo';ApiKey=$key
+    $client=@{Mode='Simulator';Port="$SimulatorPort";Directory=$directory.FullName;Organization='demo';ApiKey=$key
         Clients__admin__Secret=$secret;Clients__admin__Resource=$resource;Clients__admin__Redirect="$browser/auth/callback"}
     for($i=0;$i -lt $roles.Length;$i++){$client["Clients__admin__Scopes__$i"]=$roles[$i]}
     $binary=@('bin/Release/net10.0/Workable.WorkOS.Development.dll')
-    Start-SamplePart $tool dotnet $binary $client 7320
+    Start-SamplePart $tool dotnet $binary $client $SimulatorPort
     Start-SamplePart $hostDir dotnet @('bin/Release/net10.0/Workable.SampleHost.dll') @{
         ASPNETCORE_URLS=$api;WorkOS__ClientId='admin';WorkOS__ClientSecret=$secret;WorkOS__Organization='demo'
         WorkOS__Authority=$sim;WorkOS__ApiKey=$key;WorkOS__Audiences__0__Resource=$resource;WorkOS__Audiences__0__Clients__0='admin'
-        WORKABLE_SAMPLE_SQLSERVER_CONNECTION_STRING="Server=$server;Initial Catalog=$database;Integrated Security=true;TrustServerCertificate=true"} 7321
-    Start-SamplePart $ui node @('node_modules/next/dist/bin/next','dev','-H','127.0.0.1','-p','3320') @{
-        WORKABLE_ADMIN_UI_ALLOW_ANONYMOUS='true';WORKABLE_API_URL="$browser/workable";WORKABLE_ALLOWED_API_URLS="$browser/workable"} 3320
+        WORKABLE_SAMPLE_SQLSERVER_CONNECTION_STRING="Server=$server;Initial Catalog=$database;Integrated Security=true;TrustServerCertificate=true"} $ApiPort
+    Start-SamplePart $ui node @('node_modules/next/dist/bin/next','dev','-H','127.0.0.1','-p',"$WebPort") @{
+        WORKABLE_ADMIN_UI_ALLOW_ANONYMOUS='true';WORKABLE_API_URL="$browser/workable";WORKABLE_ALLOWED_API_URLS="$browser/workable"} $WebPort
     Start-SamplePart $tool dotnet $binary @{
-        Mode='Studio';Admin='true';Authority=$sim;Port='7322';Api=$api;Web='http://127.0.0.1:3320'
-        ClientId='admin';ClientSecret=$secret;Scopes=($roles -join ' ');Resource=$resource} 7322
+        Mode='Studio';Admin='true';Authority=$sim;Port="$GatewayPort";Api=$api;Web="http://127.0.0.1:$WebPort"
+        ClientId='admin';ClientSecret=$secret;Scopes=($roles -join ' ');Resource=$resource} $GatewayPort
     Write-Host "Admin UI $browser  Simulator $sim/dev"
     if($Smoke){
-        node --use-system-ca "$PSScriptRoot/Verify-WorkOSSample.cjs" (Resolve-Path $PlaywrightRoot).Path
+        node --use-system-ca "$PSScriptRoot/Verify-WorkOSSample.cjs" (Resolve-Path $PlaywrightRoot).Path $browser $api
         if($LASTEXITCODE){throw 'Sample smoke failed'}
     }else{while($true){Start-Sleep -Seconds 2}}
 }finally{

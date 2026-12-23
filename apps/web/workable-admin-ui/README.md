@@ -314,4 +314,4 @@ For the admin UI's proxied HTTP API calls, the browser talks only to the Next.js
 
 ## WorkOS development login
 
-Follow the [SampleHost demo](../../samples/Workable.SampleHost/README.md#workos-admin-demo) to run this UI behind the local WorkOS Studio gateway. Open the gateway on HTTPS port 7322. The Next development server on loopback port 3320 renders the shell. Only the gateway sends a bearer to the protected sample API. Local shell access grants no Workable permissions. The sample checks SignalR negotiation and MCP initialization. It does not provide a production WebSocket proxy.
+Follow the [SampleHost demo](../../samples/Workable.SampleHost/README.md#workos-admin-demo) to run this UI behind the local WorkOS Studio gateway. The gateway defaults to HTTPS port 7322 and the Next development server to loopback port 3320. Override them with `-GatewayPort` and `-WebPort` on the sample launcher. Only the gateway sends a bearer to the protected sample API. Local shell access grants no Workable permissions. The sample checks SignalR negotiation and an MCP session through `tools/list`. It does not provide a production WebSocket proxy.

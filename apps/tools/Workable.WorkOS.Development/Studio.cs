@@ -11,6 +11,8 @@ namespace Workable.Development;
 // Local browser adapter for a server-side Connect client. Tokens never go to the Next server or browser.
 internal static class Studio
 {
+    private static readonly string[] McpHeaders = ["Mcp-Session-Id", "MCP-Protocol-Version"];
+
     internal static void Map(WebApplication app)
     {
         var config = app.Configuration;
@@ -132,7 +134,20 @@ internal static class Studio
             if (backend) request.Headers.Authorization=new("Bearer",bearer);
             foreach (var name in new[]{"Accept","Accept-Language","RSC","Next-Router-State-Tree","Next-Url","If-Match"})
                 if(req.Headers.TryGetValue(name,out var value)) request.Headers.TryAddWithoutValidation(name,value.ToArray());
+            var mcp = admin && path == "/workable/mcp";
+            if (mcp)
+            {
+                foreach (var name in McpHeaders)
+                    if (req.Headers.TryGetValue(name, out var header))
+                        request.Headers.TryAddWithoutValidation(name, header.ToArray());
+            }
             using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ctx.RequestAborted);
+            if (mcp)
+            {
+                foreach (var name in McpHeaders)
+                    if (response.Headers.TryGetValues(name, out var header))
+                        ctx.Response.Headers[name] = header.ToArray();
+            }
             ctx.Response.StatusCode=(int)response.StatusCode;
             if (response.Headers.Location is { } location)
             {

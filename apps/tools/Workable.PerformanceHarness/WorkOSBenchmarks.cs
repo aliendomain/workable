@@ -96,7 +96,10 @@ public class WorkOSBenchmarks
     private sealed class Backend:HttpMessageHandler
     {
         public int Reads,Exchanges;
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct) =>
+            Task.FromResult(Respond(request));
+
+        private HttpResponseMessage Respond(HttpRequestMessage request)
         {
             if(request.Method==HttpMethod.Get)Reads++;else Exchanges++;
             object result=request.RequestUri!.AbsolutePath switch{
@@ -104,7 +107,7 @@ public class WorkOSBenchmarks
                 "/user_management/organization_memberships"=>new{data=new[]{new {organization_id="sample",user_id="synthetic",status="active",role=new{slug="reader"}}}},
                 "/authorization/organizations/sample/roles/reader"=>new{permissions=new[]{"read"}},
                 _=>throw new InvalidOperationException()};
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(result)});
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(result)};
         }
     }
 }

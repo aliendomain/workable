@@ -98,6 +98,8 @@ Example directory file
 
 Directory changes apply on fresh reads. Visit `/dev` on the simulator to inspect synthetic assignments. Controls simulate 500 ms delay, 429, 503, five-second token lifetime, key rotation or clearing outstanding grants. Reset clears delay, error and lifetime overrides. `TokenSeconds` defaults to 1800. Keys, grants and sessions are memory-only. Anyone with local access can select a simulated user. Keep this tool off shared networks.
 
+In admin mode the gateway forwards `Mcp-Session-Id` and `MCP-Protocol-Version` between client and server only for `/workable/mcp` and its `/api/workable/mcp` alias. Use the returned session ID and negotiated version for follow-up requests. The gateway supplies its own bearer for each protected request. Other routes receive neither MCP header.
+
 ### Browser grants and resource audiences
 
 Set `Resource` to the receiving API's exact identifier. The gateway sends it as `resource` on authorization, code redemption **and every refresh**. A later on-behalf-of exchange uses its own destination. The MCP resource identifies the protected tool server. Its URL in WorkOS does not install tools, upload tool definitions or grant access to them.
@@ -106,7 +108,7 @@ In Staging, omitting the resource on either browser token request returned HTTP 
 
 The gateway requests `offline_access`. The browser receives an opaque secure HTTP-only cookie. Server sessions last up to eight hours. When a refresh token is present the next request within 15 seconds of expiry refreshes under a session lock. A rejected refresh requires login. Logout removes the local session and requests revocation of the refresh token. A previously issued access token may remain valid until expiry. API requests and delegated work have no independent background refresh.
 
-[WorkOS Connect refresh grants](https://workos.com/docs/reference/workos-connect/token#refresh-token-grant) normally reuse the handle for confidential clients. The gateway saves a replacement when supplied and keeps the existing handle when omitted. Our two confidential Staging clients returned the same handle on immediate refresh. The simulator defaults to reuse and keeps a local eight-hour grant lifetime. Set `RotateRefreshTokens` to `true` to exercise single-use handles and rejection of replay. The simulator's time limit is a local development choice.
+[WorkOS Connect refresh grants](https://workos.com/docs/reference/workos-connect/token#refresh-token-grant) normally reuse the handle for confidential clients. The gateway saves a replacement when supplied and keeps the existing handle when omitted. Our two confidential Staging clients returned the same handle on immediate refresh. The simulator authenticates the client before selecting a token grant. Authorization codes and refresh handles have separate keys. Delegated tokens cannot issue browser refresh grants. The simulator defaults to reuse and keeps a local eight-hour grant lifetime. Set `RotateRefreshTokens` to `true` to exercise single-use handles and rejection of replay. The simulator's time limit is a local development choice.
 
 ## Verification
 

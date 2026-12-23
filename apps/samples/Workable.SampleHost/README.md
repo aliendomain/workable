@@ -173,8 +173,14 @@ dotnet build Workable.slnx -c Release
 ./eng/Start-WorkOSSample.ps1
 ```
 
-Visit https://localhost:7322/auth/login. Choose Alex for the sample administrator, Viewer for read-only permissions without admin access or Guest for no grants. The synthetic directory and fault controls are at https://localhost:7320/dev. The sample API listens on HTTPS port 7321 and the internal Next server uses loopback port 3320. Interactive mode uses the WorkOSDemo LocalDB instance and database. Stop the script to close its processes.
+The default ports are local development conventions. Override any of them with `-SimulatorPort` (7320), `-ApiPort` (7321), `-GatewayPort` (7322) or `-WebPort` (3320). Choose distinct available ports. The launcher uses the same values for the listeners, redirects, resource audience, gateway and browser test.
 
-For the Chrome smoke test use `./eng/Start-WorkOSSample.ps1 -Smoke -PlaywrightRoot <folder>`, pointing at a directory with the Playwright module installed. It uses a temporary database, verifies the authenticated actor, admin system list and viewer restrictions, rejects fake authentication, negotiates SignalR, initializes MCP and signs out. The check does not exercise WebSocket streaming or mutate real work. Test approval and recovery separately in the durable lifecycle suite.
+```powershell
+./eng/Start-WorkOSSample.ps1 -SimulatorPort 17320 -ApiPort 17321 -GatewayPort 17322 -WebPort 13320
+```
+
+With the defaults, visit https://localhost:7322/auth/login. Choose Alex for the sample administrator, Viewer for read-only permissions without admin access or Guest for no grants. The synthetic directory and fault controls are at https://localhost:7320/dev. The sample API listens on HTTPS port 7321 and the internal Next server uses loopback port 3320. Interactive mode uses the WorkOSDemo LocalDB instance and database. Stop the script to close its processes.
+
+For the Chrome smoke test use `./eng/Start-WorkOSSample.ps1 -Smoke -PlaywrightRoot <folder>`, pointing at a directory with the Playwright module installed. It uses a temporary database, verifies the authenticated actor, admin system list and viewer restrictions, rejects fake authentication, negotiates SignalR, initializes MCP, sends the initialized notification, lists tools in the same session and signs out. The check does not exercise WebSocket streaming or mutate real work. Test approval and recovery separately in the durable lifecycle suite.
 
 The sample selects Connect when a `WorkOS` section exists. This disables the fake identity path. See [authentication and operational settings](../../../docs/guides/workos.md). Keep the simulator local.
