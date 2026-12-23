@@ -386,7 +386,7 @@ public sealed class WorkableSqlServerProfilingPerformanceShould
     }
 
     [Fact]
-    public void SupportPlainProfilersAndMakeActiveCompletionIdempotent()
+    public async Task SupportPlainProfilersAndMakeActiveCompletionIdempotent()
     {
         var systemId = WorkSystemId.New();
         var profile = new PlainProfiler();
@@ -401,6 +401,19 @@ public sealed class WorkableSqlServerProfilingPerformanceShould
 
         observer.OnNext(new KeyValuePair<string, object?>(SqlClientCommandBefore.Name,
             CreateDiagnostic<SqlClientCommandBefore>(operationId, "ExecuteReader", command)));
+        // A process-wide listener can observe SQL from an unrelated execution context.
+        Task unrelated;
+        using (ExecutionContext.SuppressFlow())
+        {
+            unrelated = Task.Run(() =>
+            {
+                using var other = new SqlCommand { CommandText = "SELECT 2;" };
+                observer.OnNext(new KeyValuePair<string, object?>(SqlClientCommandBefore.Name,
+                    CreateDiagnostic<SqlClientCommandBefore>(Guid.NewGuid(), "ExecuteReader", other)));
+            });
+        }
+
+        await unrelated;
         var activeCommands = (System.Collections.IEnumerable)typeof(WorkableSqlServerCommandProfilingObserver)
             .GetField("activeCommands", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(observer)!;
@@ -625,7 +638,14 @@ public sealed class WorkableSqlServerProfilingPerformanceShould
 
     private sealed class MutableProfilingContextAccessor : IWorkProfilingContextAccessor
     {
-        public WorkProfilingContext? Current { get; set; }
+        // Match the production profiler's execution-context boundary for process-wide diagnostics.
+        private readonly AsyncLocal<WorkProfilingContext?> current = new();
+
+        public WorkProfilingContext? Current
+        {
+            get => this.current.Value;
+            set => this.current.Value = value;
+        }
 
         public bool TryGetCurrent(out WorkProfilingContext context)
         {
