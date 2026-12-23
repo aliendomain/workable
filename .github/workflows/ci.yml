@@ -32,7 +32,28 @@ jobs:
         run: dotnet build ./Workable.slnx --configuration Release --no-restore -maxcpucount:1 -p:UseSharedCompilation=false
 
       - name: Test
-        run: dotnet test ./Workable.slnx --configuration Release --no-build --logger "trx;LogFileName=test-results.trx" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type none
+        run: dotnet test ./Workable.slnx --configuration Release --no-build --collect "XPlat Code Coverage" --logger "trx;LogFileName=test-results.trx" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type none
+
+      - name: Check branch coverage
+        shell: pwsh
+        run: ./eng/Coverage.ps1
+
+      - name: Validate packages and install the development tool
+        shell: pwsh
+        run: ./eng/Packages.ps1 -Mode Candidate -Output ./artifacts/candidate -Commit "$env:GITHUB_SHA"
+
+      - name: Test promotion checks on an isolated copy
+        shell: pwsh
+        run: ./eng/Test-Packages.ps1 -Candidate ./artifacts/candidate
+
+      - name: Retain verified candidate
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ github.sha }}-${{ github.run_attempt }}
+          path: artifacts/candidate/
+          retention-days: 14
+          if-no-files-found: error
 
       - name: Upload test results
         if: always()

@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../../../packages/core/Workable.WorkOS/Workable.WorkOS.csproj" />
     <ProjectReference Include="..\..\..\packages\core\Workable\Workable.csproj" />
     <ProjectReference Include="..\..\..\packages\core\Workable.HttpApi\Workable.HttpApi.csproj" />
     <ProjectReference Include="..\..\..\packages\core\Workable.Mcp\Workable.Mcp.csproj" />

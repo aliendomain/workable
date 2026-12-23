@@ -3432,13 +3432,23 @@ public sealed class WorkflowRuntimeInternalsShould
         var requestContext = WorkRequestContext.Create(WorkInvocationChannel.InProcess);
 
         var handle = await runtime.Start(workflow.Definition.Name, requestContext);
-        await failedWriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(1));
         var execution = GetExecutions(runtime)[handle.RunId!.Value];
         var publicCompletion = handle.WaitForCompletion();
-
-        Assert.False(publicCompletion.IsCompleted);
-        Assert.Equal(WorkflowRunStatus.Running, runtime.Get(handle.RunId.Value)?.Status);
-        releaseFailedWrite.TrySetResult();
+        try
+        {
+            // Start schedules execution on the thread pool. Assert ordering independently of dispatch latency.
+            // Keep a separate watchdog for stalled runs.
+            var first = await Task.WhenAny(failedWriteEntered.Task, execution, publicCompletion)
+                .WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Same(failedWriteEntered.Task, first);
+            Assert.False(execution.IsCompleted);
+            Assert.False(publicCompletion.IsCompleted);
+            Assert.Equal(WorkflowRunStatus.Running, runtime.Get(handle.RunId.Value)?.Status);
+        }
+        finally
+        {
+            releaseFailedWrite.TrySetResult();
+        }
 
         if (isCanceled)
         {

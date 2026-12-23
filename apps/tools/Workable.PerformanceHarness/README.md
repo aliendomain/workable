@@ -508,3 +508,26 @@ dotnet run --project apps\tools\Workable.PerformanceHarness --configuration Rele
 Experimental opt-in benchmarks:
 
 - `ExperimentalSignalRConnectionBenchmarks` measures connection and watch/unwatch setup only. Use `--scenario signalr-fanout-matrix` for realtime delivery and fanout measurements.
+
+## WorkOS Connect
+
+From this directory run the signed request benchmarks after building Release. Store artifacts outside the checkout.
+
+```powershell
+dotnet run -c Release --no-build -- --benchmark --filter '*WorkOSBenchmarks*' --inProcess --warmupCount 8 --iterationCount 16 --invocationCount 2048 --unrollFactor 1 --artifacts "$env:TEMP/WorkOS-bench"
+```
+
+TestServer verifies an RS256 bearer on each request. An in-memory HTTP handler supplies synthetic directory and token responses. Setup checks the number of directory reads and that two exchanges to the same destination in one request result in one provider call. A 30-second cache is warm. Zero disables permission caching. Neither mode shares delegated tokens between requests.
+
+Local Windows Release measurements on December 22, 2026, in-process, 25 seconds total. Times are mean ± standard deviation. Allocation is per request.
+
+| Scenario | Cache seconds | Time (µs) | KB |
+| --- | ---: | ---: | ---: |
+| Authenticate | 0 | 72.74 ± 17.65 | 37.31 |
+| Delegate once | 0 | 66.56 ± 1.18 | 42.98 |
+| Delegate twice | 0 | 66.21 ± 0.41 | 43.46 |
+| Authenticate | 30 | 49.04 ± 2.06 | 28.89 |
+| Delegate once | 30 | 58.17 ± 2.58 | 34.57 |
+| Delegate twice | 30 | 53.66 ± 1.06 | 35.04 |
+
+An initial short warmup was sensitive to startup. Uncached authentication still showed substantial variance in the longer run. Use the allocation and verified call counts when evaluating reuse. Timing differences between one and two exchanges are inconclusive. These numbers exclude network, directory service latency, browser refresh and SQL. Choose the cache duration based on the acceptable delay in revocation.

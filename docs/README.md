@@ -15,6 +15,9 @@ Start with [Getting Started](guides/getting-started.md) if you are evaluating wh
 
 ## Guides
 
+- [Local NuGet feed and release promotion](guides/releasing.md) covers testing, candidate verification and publication.
+- [WorkOS Connect and the local simulator](guides/workos.md) covers identity, permissions and delegated tokens.
+
 - [Getting Started](guides/getting-started.md): package split, work author setup, host setup, queueing work, and the preferred ASP.NET Core dispatcher path for custom HTTP endpoints.
 - [Implementing Work](guides/implementing-work.md): write executor code, use `IWorkExecutionContext`, and understand failure, cancellation, pause, and interruption behavior.
 - [Iteration Status Streams](guides/iteration-status-streams.md): publish ordered per-iteration progress, subscribe in process or through SignalR, and resume safely with replay cursors.

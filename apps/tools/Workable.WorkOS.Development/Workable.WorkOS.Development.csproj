@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>true</IsPackable>
+    <InformationalVersion>$(PackageVersion)</InformationalVersion>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>workos-dev</ToolCommandName>
+    <Description>Workable WorkOS development identity simulator and local Studio gateway.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.0" />
+    <InternalsVisibleTo Include="Workable.WorkOS.Tests" />
+  </ItemGroup>
+</Project>

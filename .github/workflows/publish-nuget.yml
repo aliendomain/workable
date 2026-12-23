@@ -4,70 +4,91 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: NuGet package version to publish.
+        description: Verified version in Directory.Build.props
+        type: string
         required: true
+      run_id:
+        description: Optional successful CI push run ID for this main commit
+        required: false
         type: string
 
 permissions:
   contents: read
-  id-token: write
+  actions: read
+
+concurrency:
+  group: nuget-publish
+  cancel-in-progress: false
 
 jobs:
-  publish:
-    name: Pack and publish
+  verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-
+    outputs:
+      artifact: ${{ steps.source.outputs.artifact }}
+      run_id: ${{ steps.source.outputs.run_id }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Require the successful CI push for this revision
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RUN_ID" ]]; then
+            RUN_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&status=success" --jq '.workflow_runs[0].id // empty')"
+          fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo 'No successful main CI run for this revision'; exit 1; }
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")"
+          jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/ci.yml" and .event == "push" and .head_branch == "main" and
+            .head_repository.full_name == $repo and .head_sha == $sha and .conclusion == "success"
+          ' <<<"$run"
+          echo "artifact=packages-$GITHUB_SHA-$(jq -r .run_attempt <<<"$run")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.source.outputs.run_id }}
+          path: candidate
+      - name: Verify version, dependencies and all digests
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./eng/Packages.ps1 -Mode Verify -Output ./candidate -Version $env:VERSION -Commit $env:GITHUB_SHA
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.verify.outputs.artifact }}
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run_id }}
+          path: candidate
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-
-      - name: Restore
-        run: dotnet restore ./Workable.slnx --disable-parallel -p:RestoreBuildInParallel=false
-
-      - name: Build
-        run: dotnet build ./Workable.slnx --configuration Release --no-restore -maxcpucount:1 -p:UseSharedCompilation=false
-
-      - name: Test
-        run: dotnet test ./Workable.slnx --configuration Release --no-build --logger "trx;LogFileName=test-results.trx" --blame-hang --blame-hang-timeout 2m --blame-hang-dump-type none
-
-      - name: Pack
+      - shell: pwsh
         env:
-          PACKAGE_VERSION: ${{ inputs.version }}
-        run: |
-          PACKAGE_RELEASE_NOTES_FILE="./releases/${PACKAGE_VERSION}.md"
-          if [ ! -f "$PACKAGE_RELEASE_NOTES_FILE" ]; then
-            echo "Expected release notes file '$PACKAGE_RELEASE_NOTES_FILE' was not found."
-            exit 1
-          fi
-          PACKAGE_RELEASE_NOTES_FILE="$(realpath "$PACKAGE_RELEASE_NOTES_FILE")"
-          dotnet pack ./packages/core/Workable.Sdk/Workable.Sdk.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.Abstractions/Workable.Abstractions.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable/Workable.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.AspNetCore/Workable.AspNetCore.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.Entra/Workable.Entra.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.Views/Workable.Views.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.HttpApi/Workable.HttpApi.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.Mcp/Workable.Mcp.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/core/Workable.SignalR/Workable.SignalR.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-          dotnet pack ./packages/extensions/sqlserver/Workable.SqlServer/Workable.SqlServer.csproj --configuration Release --no-build --output ./artifacts/packages -p:PackageVersion="$PACKAGE_VERSION" "-p:PackageReleaseNotesFile=$PACKAGE_RELEASE_NOTES_FILE" -p:BuildInParallel=false
-
-      - name: Upload packages
-        uses: actions/upload-artifact@v4
-        with:
-          name: nuget-packages
-          path: ./artifacts/packages/*.nupkg
-          if-no-files-found: error
-
-      - name: NuGet trusted publishing login
-        id: nuget-login
+          VERSION: ${{ inputs.version }}
+        run: ./eng/Packages.ps1 -Mode Verify -Output ./candidate -Version $env:VERSION -Commit $env:GITHUB_SHA
+      - id: nuget-login
         uses: NuGet/login@v1
         with:
           user: ${{ vars.NUGET_USER }}
-
-      - name: Publish packages
-        run: dotnet nuget push "./artifacts/packages/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --skip-duplicate
+      - name: Publish previously verified packages
+        env:
+          KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "./candidate/*.nupkg" --source https://api.nuget.org/v3/index.json --api-key "$KEY"

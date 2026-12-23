@@ -311,3 +311,7 @@ The admin UI accepts realtime hub paths only when the hosted system reports an H
 The hosted SignalR application must extract the browser token supplied through SignalR's `accessTokenFactory`. Use the host's existing JWT event/middleware, or add `UseWorkableSignalRAccessTokens()` after routing and before authentication. Do not install both extraction paths. The bridge only promotes the token to an authorization header; the host's authentication handler still owns validation and challenge behavior.
 
 For the admin UI's proxied HTTP API calls, the browser talks only to the Next.js origin, so the hosted Workable HTTP API usually does not need browser CORS for those requests. Realtime is different: the browser connects directly to the hosted SignalR hub URL reported by the Workable host. If that hub is on another origin, the hosted application must configure CORS for the SignalR endpoint, for example with `app.MapWorkableSignalR().RequireCors("WorkableRealtime")`.
+
+## WorkOS development login
+
+Follow the [SampleHost demo](../../samples/Workable.SampleHost/README.md#workos-admin-demo) to run this UI behind the local WorkOS Studio gateway. The gateway defaults to HTTPS port 7322 and the Next development server to loopback port 3320. Override them with `-GatewayPort` and `-WebPort` on the sample launcher. Only the gateway sends a bearer to the protected sample API. Local shell access grants no Workable permissions. The sample checks SignalR negotiation and an MCP session through `tools/list`. It does not provide a production WebSocket proxy.
