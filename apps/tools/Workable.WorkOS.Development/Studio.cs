@@ -11,7 +11,14 @@ namespace Workable.Development;
 // Local browser adapter for a server-side Connect client. Tokens never go to the Next server or browser.
 internal static class Studio
 {
-    private static readonly string[] McpHeaders = ["Mcp-Session-Id", "MCP-Protocol-Version"];
+    private static readonly HashSet<string> RequestHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Accept", "Accept-Language", "RSC", "Next-Router-State-Tree", "Next-Url", "If-Match"
+    };
+    private static readonly HashSet<string> McpHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Mcp-Session-Id", "MCP-Protocol-Version"
+    };
 
     internal static void Map(WebApplication app)
     {
@@ -132,21 +139,17 @@ internal static class Studio
                 if (req.ContentType!=null) request.Content.Headers.ContentType=MediaTypeHeaderValue.Parse(req.ContentType);
             }
             if (backend) request.Headers.Authorization=new("Bearer",bearer);
-            foreach (var name in new[]{"Accept","Accept-Language","RSC","Next-Router-State-Tree","Next-Url","If-Match"})
-                if(req.Headers.TryGetValue(name,out var value)) request.Headers.TryAddWithoutValidation(name,value.ToArray());
             var mcp = admin && path == "/workable/mcp";
-            if (mcp)
-            {
-                foreach (var name in McpHeaders)
-                    if (req.Headers.TryGetValue(name, out var header))
-                        request.Headers.TryAddWithoutValidation(name, header.ToArray());
-            }
+            var forwarded = req.Headers.Where(header => RequestHeaders.Contains(header.Key)
+                || (mcp && McpHeaders.Contains(header.Key)));
+            foreach (var (name, values) in forwarded)
+                request.Headers.TryAddWithoutValidation(name, values.ToArray());
+
             using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ctx.RequestAborted);
             if (mcp)
             {
-                foreach (var name in McpHeaders)
-                    if (response.Headers.TryGetValues(name, out var header))
-                        ctx.Response.Headers[name] = header.ToArray();
+                foreach (var (name, values) in response.Headers.Where(header => McpHeaders.Contains(header.Key)))
+                    ctx.Response.Headers[name] = values.ToArray();
             }
             ctx.Response.StatusCode=(int)response.StatusCode;
             if (response.Headers.Location is { } location)

@@ -137,7 +137,8 @@ public sealed class AuthorizationTests
     private sealed class Remote : HttpMessageHandler,IHttpClientFactory
     {
         public HttpClient CreateClient(string name)=>new(this,false);
-        public string User="alice",Org="org",Status="active",Slug="read",Token="delegated";
+        private const string User = "alice";
+        public string Org="org",Status="active",Slug="read",Token="delegated";
         public int Calls;
         public bool Multi;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage message,CancellationToken token)

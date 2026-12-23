@@ -59,9 +59,8 @@ internal sealed class Permissions(ConnectOptions options, IHttpClientFactory fac
         var roles = membership.TryGetProperty("roles", out var many)
             ? many.EnumerateArray().ToArray() : [membership.GetProperty("role")];
         HashSet<string> permissions = new(StringComparer.Ordinal);
-        foreach (var role in roles)
+        foreach (var slug in roles.Select(role => role.GetProperty("slug").GetString()))
         {
-            var slug = role.GetProperty("slug").GetString()!;
             if (string.IsNullOrWhiteSpace(slug) || slug is "." or "..") throw new InvalidDataException();
             var info = await Read($"{options.Api}/authorization/organizations/{org}/roles/{Uri.EscapeDataString(slug)}");
             permissions.UnionWith(info.GetProperty("permissions").Deserialize<string[]>()!);

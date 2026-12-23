@@ -115,10 +115,11 @@ public sealed class ProtocolTests : IDisposable
         var query=new Dictionary<string,string?>{["client_id"]="web",["redirect_uri"]=Site+"/auth/callback",
             ["response_type"]="code",["resource"]=Resource,["state"]=Simulator.RandomId(),["scope"]="read",
             ["code_challenge_method"]="S256",["code_challenge"]=Base64UrlEncoder.Encode(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(verifier)))};
-        foreach(var key in query.Keys)
+        var invalidQueries = query.Keys.Select(key => new Dictionary<string,string?>(query) { [key] = "bad" });
+        foreach (var bad in invalidQueries)
         {
-            var bad=new Dictionary<string,string?>(query){[key]="bad"};
-            Assert.Equal(HttpStatusCode.BadRequest,(await c.GetAsync(QueryHelpers.AddQueryString("/oauth2/authorize",bad))).StatusCode);
+            using var rejected = await c.GetAsync(QueryHelpers.AddQueryString("/oauth2/authorize",bad));
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
         }
         var url=QueryHelpers.AddQueryString("/oauth2/authorize",query);
         Assert.Contains("Test user",await c.GetStringAsync(url));
